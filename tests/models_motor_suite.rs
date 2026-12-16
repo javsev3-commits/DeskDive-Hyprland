@@ -3,16 +3,21 @@ mod fixture;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
-    desktop::{NormPoint, PointerState, Rect},
-    models::{ModelError, MotorEvent, MotorGoal, MotorStatus, Target, motor},
+    desktop::{MouseButton, NormPoint, Observation, PointerState, Rect},
+    models::{ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Target, motor},
 };
 use fixture::{ctx, observation, profile, ws};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
+    sync::oneshot,
     time::{Instant, timeout},
+};
+use tokio_tungstenite::{
+    accept_async,
+    tungstenite::{Message, protocol::CloseFrame, protocol::frame::coding::CloseCode},
 };
 
 fn move_to(query: &str) -> MotorGoal {
@@ -393,6 +398,262 @@ async fn dexter_v106_round_trip_preserves_the_observation_and_capture_relative_o
     );
 }
 
+async fn open_dexter_session(tcp: &TcpListener, (w, h): (u32, u32), sid: &str) -> ws::Socket {
+    let (tcp, _) = timeout(Duration::from_secs(3), tcp.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut socket = accept_async(tcp).await.unwrap();
+    assert_eq!(
+        ws::receive(&mut socket, "config").await.fields["protocol_version"],
+        106
+    );
+    ws::send(
+        &mut socket,
+        json!({
+            "type":"server_config", "protocol_version":106, "control_hz":30,
+            "image_schedule":{"request_stride":4, "image_on_every_capture":true},
+            "combine":{"name":"play_steps"},
+            "play":{"button_threshold":0.5, "scroll_threshold":0.5, "scroll_gain":1., "cursor_deadzone":0.}
+        }),
+    )
+    .await;
+    let view = ws::receive(&mut socket, "view").await.fields;
+    let capture = json!({"x":-200,"y":50,"w":w,"h":h});
+    assert_eq!(view["display"], capture);
+    assert_eq!(view["wanted"], capture);
+    ws::send(&mut socket, json!({"type":"view_set", "capture":capture})).await;
+    let warmup = ws::receive(&mut socket, "warmup").await;
+    assert_eq!(
+        image::load_from_memory(&warmup.frame)
+            .unwrap()
+            .into_rgb8()
+            .dimensions(),
+        (w, h)
+    );
+    ws::send(&mut socket, json!({"type":"warmup_done"})).await;
+    begin_dexter_session(&mut socket, sid, "Move the pointer to Edit").await;
+    socket
+}
+
+async fn begin_dexter_session(socket: &mut ws::Socket, sid: &str, expected: &str) {
+    assert_eq!(
+        ws::receive(socket, "session_begin").await.fields["session_id"],
+        sid
+    );
+    ws::send(socket, json!({"type":"session_ready", "session_id":sid})).await;
+    let instruction = ws::receive(socket, "instruction").await.fields;
+    assert_eq!(instruction["session_id"], sid);
+    assert_eq!(instruction["frame_id"], 0);
+    assert_eq!(instruction["text"], expected);
+}
+
+async fn complete_dexter_session(socket: &mut ws::Socket, sid: &str, id: u64) {
+    let sid = json!(sid);
+    let obs = ws::ack(socket, &sid).await;
+    assert_eq!(obs["observation_id"], id);
+    assert_eq!(obs["frame_id"], 0);
+    assert_eq!(obs["request"], true);
+    ws::send(socket, ws::actions(&obs, "complete")).await;
+    ws::end(socket, &sid).await;
+}
+
+async fn expect_dexter_close(socket: &mut ws::Socket) {
+    assert!(matches!(
+        timeout(Duration::from_secs(3), socket.next()).await,
+        Ok(Some(Ok(Message::Close(_))))
+    ));
+}
+
+async fn assert_dexter_completed(motor: &dyn Motor, sid: &str, obs: Observation) {
+    assert_dexter_goal_completed(motor, sid, move_to("Edit"), obs).await;
+}
+
+async fn assert_dexter_goal_completed(
+    motor: &dyn Motor,
+    sid: &str,
+    goal: MotorGoal,
+    obs: Observation,
+) {
+    let mut context = ctx();
+    context.session_id = sid.into();
+    let id = obs.observation_id;
+    let events = motor
+        .run(context, goal, stream::iter([obs]).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [MotorEvent::Samples { observation_id, .. }, MotorEvent::Finished { status: MotorStatus::Completed }]
+            if *observation_id == id
+    ));
+}
+
+#[tokio::test]
+async fn dexter_reuses_one_warm_connection_for_sequential_goals() {
+    let (tcp, url) = ws::listener().await;
+    let server = tokio::spawn(async move {
+        let mut socket = open_dexter_session(&tcp, (101, 51), "first").await;
+        complete_dexter_session(&mut socket, "first", 1).await;
+        begin_dexter_session(
+            &mut socket,
+            "second",
+            "Click Save with the Left button 1 time(s)",
+        )
+        .await;
+        complete_dexter_session(&mut socket, "second", 2).await;
+        assert!(tcp.accept().now_or_never().is_none());
+    });
+    let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+    assert_dexter_completed(motor.as_ref(), "first", observation(1)).await;
+    let click = MotorGoal::Click {
+        query: Target::Query("Save".into()),
+        button: MouseButton::Left,
+        count: 1,
+    };
+    assert_dexter_goal_completed(motor.as_ref(), "second", click, observation(2)).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dexter_replaces_the_warm_connection_when_frame_dimensions_change() {
+    let (tcp, url) = ws::listener().await;
+    let server = tokio::spawn(async move {
+        let mut socket = open_dexter_session(&tcp, (101, 51), "first").await;
+        complete_dexter_session(&mut socket, "first", 1).await;
+        expect_dexter_close(&mut socket).await;
+        let mut socket = open_dexter_session(&tcp, (120, 60), "second").await;
+        complete_dexter_session(&mut socket, "second", 2).await;
+    });
+    let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+    assert_dexter_completed(motor.as_ref(), "first", observation(1)).await;
+    let mut resized = observation(2);
+    resized.frame = Arc::new(image::RgbaImage::new(120, 60));
+    assert_dexter_completed(motor.as_ref(), "second", resized).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dexter_reconnects_after_an_idle_tcp_drop_or_websocket_close() {
+    for code in [
+        None,
+        Some(CloseCode::Normal),
+        Some(CloseCode::Away),
+        Some(CloseCode::Error),
+    ] {
+        let (tcp, url) = ws::listener().await;
+        let (closed, idle) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut first = open_dexter_session(&tcp, (101, 51), "first").await;
+            complete_dexter_session(&mut first, "first", 1).await;
+            if let Some(code) = code {
+                first
+                    .close(Some(CloseFrame {
+                        code,
+                        reason: "idle".into(),
+                    }))
+                    .await
+                    .unwrap();
+            } else {
+                drop(first);
+            }
+            closed.send(()).unwrap();
+            let mut second = open_dexter_session(&tcp, (101, 51), "second").await;
+            complete_dexter_session(&mut second, "second", 2).await;
+        });
+        let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+        assert_dexter_completed(motor.as_ref(), "first", observation(1)).await;
+        idle.await.unwrap();
+        assert_dexter_completed(motor.as_ref(), "second", observation(2)).await;
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dexter_preserves_warm_close_rejections_and_opens_fresh_for_the_next_goal() {
+    for code in [4400_u16, 1002, 1008] {
+        let (tcp, url) = ws::listener().await;
+        let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+        let (mut socket, ()) = tokio::join!(
+            async {
+                let mut socket = open_dexter_session(&tcp, (101, 51), "first").await;
+                complete_dexter_session(&mut socket, "first", 1).await;
+                socket
+            },
+            assert_dexter_completed(motor.as_ref(), "first", observation(1))
+        );
+        socket
+            .close(Some(CloseFrame {
+                code: code.into(),
+                reason: "rejected".into(),
+            }))
+            .await
+            .unwrap();
+
+        let mut context = ctx();
+        context.session_id = "second".into();
+        let mut output = motor.run(
+            context,
+            move_to("Edit"),
+            stream::iter([observation(2)]).boxed(),
+        );
+        tokio::select! {
+            _ = tcp.accept() => panic!("unexpected reconnect after close {code}"),
+            result = timeout(Duration::from_secs(3), output.next()) => assert!(matches!(
+                result.unwrap(),
+                Some(Err(ModelError::Protocol(reason))) if reason == format!("VLA closed with code {code}")
+            )),
+        }
+        assert!(output.next().await.is_none());
+        assert!(tcp.accept().now_or_never().is_none());
+
+        tokio::join!(
+            async {
+                let mut fresh = open_dexter_session(&tcp, (101, 51), "third").await;
+                complete_dexter_session(&mut fresh, "third", 3).await;
+            },
+            assert_dexter_completed(motor.as_ref(), "third", observation(3))
+        );
+    }
+}
+
+#[tokio::test]
+async fn dexter_reports_invalid_warm_session_replies_without_reconnecting() {
+    for reply in [
+        json!({"type":"session_ready", "session_id":"wrong"}),
+        json!({"type":"warmup_done"}),
+    ] {
+        let (tcp, url) = ws::listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = open_dexter_session(&tcp, (101, 51), "first").await;
+            complete_dexter_session(&mut socket, "first", 1).await;
+            assert_eq!(
+                ws::receive(&mut socket, "session_begin").await.fields["session_id"],
+                "second"
+            );
+            ws::send(&mut socket, reply).await;
+            (tcp, socket)
+        });
+        let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+        assert_dexter_completed(motor.as_ref(), "first", observation(1)).await;
+        let mut context = ctx();
+        context.session_id = "second".into();
+        let mut output = motor.run(
+            context,
+            move_to("Edit"),
+            stream::iter([observation(2)]).boxed(),
+        );
+        assert!(matches!(
+            output.next().await,
+            Some(Err(ModelError::Protocol(reason))) if reason == "Expected matching session_ready"
+        ));
+        assert!(output.next().await.is_none());
+        let (tcp, _socket) = server.await.unwrap();
+        assert!(tcp.accept().now_or_never().is_none());
+    }
+}
+
 #[tokio::test]
 async fn dexter_streams_history_while_waiting_and_skips_inference_between_requests() {
     let (tcp, url) = ws::listener().await;
@@ -490,15 +751,19 @@ async fn dexter_rejects_a_refused_view_and_a_version_mismatch_before_warmup() {
 }
 
 #[tokio::test]
-async fn dexter_cancels_in_flight_inference_and_still_ends_the_session() {
+async fn dexter_ends_a_cancelled_session_and_opens_a_fresh_connection() {
     let (tcp, url) = ws::listener().await;
     let context = ctx();
     let token = context.cancellation_token.clone();
     let server = tokio::spawn(async move {
-        let (mut socket, sid) = ws::begin(tcp).await;
+        let mut socket = open_dexter_session(&tcp, (101, 51), "lane-d").await;
+        let sid = json!("lane-d");
         ws::ack(&mut socket, &sid).await;
         token.cancel();
         ws::end(&mut socket, &sid).await;
+        expect_dexter_close(&mut socket).await;
+        let mut socket = open_dexter_session(&tcp, (101, 51), "next").await;
+        complete_dexter_session(&mut socket, "next", 10).await;
     });
     let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
     let input = stream::iter([observation(9)])
@@ -510,6 +775,49 @@ async fn dexter_cancels_in_flight_inference_and_still_ends_the_session() {
         Some(Err(ModelError::Cancelled))
     ));
     assert!(events.next().await.is_none());
+    assert_dexter_completed(motor.as_ref(), "next", observation(10)).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dexter_reports_a_bad_session_end_and_opens_a_fresh_connection() {
+    let (tcp, url) = ws::listener().await;
+    let server = tokio::spawn(async move {
+        let mut socket = open_dexter_session(&tcp, (101, 51), "lane-d").await;
+        let obs = ws::ack(&mut socket, &json!("lane-d")).await;
+        ws::send(&mut socket, ws::actions(&obs, "complete")).await;
+        assert_eq!(
+            ws::receive(&mut socket, "session_end").await.fields["session_id"],
+            "lane-d"
+        );
+        ws::send(
+            &mut socket,
+            json!({"type":"session_ended", "session_id":"wrong"}),
+        )
+        .await;
+        expect_dexter_close(&mut socket).await;
+        let mut socket = open_dexter_session(&tcp, (101, 51), "next").await;
+        complete_dexter_session(&mut socket, "next", 2).await;
+    });
+    let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+    let mut output = motor.run(
+        ctx(),
+        move_to("Edit"),
+        stream::iter([observation(1)]).boxed(),
+    );
+    assert!(matches!(
+        output.try_next().await.unwrap(),
+        Some(MotorEvent::Samples {
+            observation_id: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        output.next().await,
+        Some(Err(ModelError::Protocol(reason))) if reason == "Expected matching session_ended"
+    ));
+    assert!(output.next().await.is_none());
+    assert_dexter_completed(motor.as_ref(), "next", observation(2)).await;
     server.await.unwrap();
 }
 

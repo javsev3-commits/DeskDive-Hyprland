@@ -7,7 +7,10 @@ use std::{
 
 use futures::{StreamExt, stream};
 use image::{RgbImage, RgbaImage, buffer::ConvertBuffer, codecs::jpeg::JpegEncoder};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::timeout,
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
@@ -24,10 +27,17 @@ use wire::{Actions, Config, Reply, Request, Socket, Status, VERSION, View};
 
 type Sender = mpsc::Sender<Result<MotorEvent, ModelError>>;
 
+struct Warm {
+    socket: Socket,
+    config: Config,
+    view: View,
+}
+
 #[derive(Clone)]
 pub(super) struct Dexter {
     endpoint: Url,
     auth: Option<HeaderValue>,
+    warm: Arc<Mutex<Option<Warm>>>,
 }
 
 impl Dexter {
@@ -48,7 +58,33 @@ impl Dexter {
                 Ok(auth)
             })
             .transpose()?;
-        Ok(Self { endpoint, auth })
+        Ok(Self {
+            endpoint,
+            auth,
+            warm: Arc::default(),
+        })
+    }
+
+    async fn acquire(
+        &self,
+        view: View,
+        jpeg: &[u8],
+        sid: &str,
+    ) -> Result<(Socket, Config), ModelError> {
+        let cached = self.warm.lock().await.take();
+        if let Some(mut warm) = cached {
+            if warm.view == view {
+                match begin_session(&mut warm.socket, sid).await {
+                    Ok(()) => return Ok((warm.socket, warm.config)),
+                    Err(ModelError::Transport(_)) => {}
+                    Err(ModelError::Protocol(msg)) if retryable_close(&msg) => {}
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let _ = timeout(Duration::from_millis(50), warm.socket.0.close(None)).await;
+            }
+        }
+        self.open(view, jpeg, sid).await
     }
 
     async fn open(
@@ -112,15 +148,7 @@ impl Dexter {
         if !matches!(socket.receive().await?, Reply::WarmupDone) {
             return Err(ModelError::Protocol("Expected warmup_done".into()));
         }
-        socket
-            .send(Request::SessionBegin { session_id: sid })
-            .await?;
-        if !matches!(socket.receive().await?, Reply::SessionReady { session_id } if session_id == sid)
-        {
-            return Err(ModelError::Protocol(
-                "Expected matching session_ready".into(),
-            ));
-        }
+        begin_session(&mut socket, sid).await?;
         Ok((socket, config))
     }
 
@@ -154,19 +182,19 @@ impl Dexter {
             };
             let jpeg = encode(first.frame.clone()).await?;
             let started = Instant::now();
-            let (socket, config) = self.open(view, &jpeg, sid).await?;
+            let (socket, config) = self.acquire(view, &jpeg, sid).await?;
             telemetry::record(|trace| {
                 trace.model = config.model.clone();
                 trace.handshake = Some(started.elapsed());
             });
-            Ok(Some((socket, config, first, jpeg)))
+            Ok(Some((socket, config, view, first, jpeg)))
         };
         let started = tokio::select! {
             biased;
             _ = tx.closed() => return Err(ModelError::Cancelled),
             result = cancellable(ctx, start) => result?,
         };
-        let Some((mut socket, config, first, jpeg)) = started else {
+        let Some((mut socket, config, view, first, jpeg)) = started else {
             return Ok(MotorStatus::TargetNotFound);
         };
         let active = async {
@@ -179,7 +207,7 @@ impl Dexter {
                 .await?;
             play(
                 &mut socket,
-                config,
+                &config,
                 sid,
                 (first, jpeg),
                 observations,
@@ -207,13 +235,26 @@ impl Dexter {
                 }
             }
         };
+        let result = match result {
+            Ok(status) => cancellable(ctx, end).await.map(|()| status),
+            Err(error) => {
+                // A failed or cancelled step must not wait on the worker to finish inference.
+                let _ = timeout(Duration::from_millis(100), end).await;
+                Err(error)
+            }
+        };
         if result.is_ok() {
-            cancellable(ctx, end).await?;
-        } else {
-            // A failed or cancelled step must not wait on the worker to finish inference.
-            let _ = timeout(Duration::from_millis(100), end).await;
+            let mut slot = self.warm.lock().await;
+            if slot.is_none() && !tx.is_closed() && !ctx.cancellation_token.is_cancelled() {
+                *slot = Some(Warm {
+                    socket,
+                    config,
+                    view,
+                });
+                return result;
+            }
         }
-        let _ = socket.0.close(None).await;
+        let _ = timeout(Duration::from_millis(50), socket.0.close(None)).await;
         result
     }
 }
@@ -254,6 +295,24 @@ impl Motor for Dexter {
         .flatten()
         .boxed()
     }
+}
+
+fn retryable_close(message: &str) -> bool {
+    message
+        .strip_prefix("VLA closed with code ")
+        .is_some_and(|code| matches!(code, "1000" | "1001" | "1011"))
+}
+
+async fn begin_session(socket: &mut Socket, sid: &str) -> Result<(), ModelError> {
+    socket
+        .send(Request::SessionBegin { session_id: sid })
+        .await?;
+    if !matches!(socket.receive().await?, Reply::SessionReady { session_id } if session_id == sid) {
+        return Err(ModelError::Protocol(
+            "Expected matching session_ready".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn instruction(goal: MotorGoal) -> Result<String, ModelError> {
@@ -318,7 +377,7 @@ fn state(obs: &Observation) -> Result<[f64; 5], ModelError> {
 
 async fn play(
     socket: &mut Socket,
-    config: Config,
+    config: &Config,
     sid: &str,
     (first, jpeg): (Observation, Vec<u8>),
     observations: Input<Observation>,
@@ -371,7 +430,7 @@ async fn play(
                             || action.observation_id.is_some_and(|value| value != oid) {
                             return Err(ModelError::Protocol("Mismatched VLA actions".into()));
                         }
-                        let states = pointer.burst(&action, &config)?;
+                        let states = pointer.burst(&action, config)?;
                         telemetry::record(|trace| trace.steps.push(telemetry::Step {
                             observation_id: oid, frame_id: id, elapsed: Instant::now() - started,
                             old_frame_id: action.old_frame_id, first_frame_id: action.first_frame_id,

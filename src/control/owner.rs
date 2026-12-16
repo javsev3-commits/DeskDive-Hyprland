@@ -18,6 +18,60 @@ use review::Pending;
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 
+enum TurnWork {
+    Dialogue(Option<Result<BrainEvent, ModelError>>),
+    Playback(Result<(), AudioError>),
+    Job(Box<Work>, Completion),
+    Speech(Option<Result<SpeechEvent, ModelError>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn next_work(
+    dialogue: &mut Option<Dialogue>,
+    playback: &mut Option<BoxFuture<'static, Result<(), AudioError>>>,
+    job: &mut Option<Job>,
+    speech: &mut Option<Microphone>,
+    audio_sink: Option<mpsc::Sender<BrainInput>>,
+    has_pending: bool,
+    busy: bool,
+) -> TurnWork {
+    let speech_ready = speech.is_some() && !has_pending && (job.is_none() || dialogue.is_some());
+    let poll_speech = async {
+        if let Some(input) = audio_sink {
+            // We are the only producer. Wait for space for this PCM
+            // chunk plus the outstanding tool result and its frame, but do not
+            // let a closed brain channel impersonate microphone EOF.
+            let _ = input.reserve_many(3).await;
+        }
+        speech.as_mut().unwrap().events.next().await
+    };
+    if busy {
+        tokio::select! {
+            biased;
+            // Urgent withdrawals and errors must preempt busy work.
+            event = async { dialogue.as_mut().unwrap().next_event(true).await }, if dialogue.is_some() => {
+                TurnWork::Dialogue(event)
+            }
+            result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
+                TurnWork::Playback(result)
+            }
+            (work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
+                TurnWork::Job(Box::new(work), completion)
+            }
+            event = poll_speech, if speech_ready => TurnWork::Speech(event),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            // While idle, queued user speech wins over an ordinary Brain completion.
+            event = poll_speech, if speech_ready => TurnWork::Speech(event),
+            event = async { dialogue.as_mut().unwrap().next_event(false).await }, if dialogue.is_some() => {
+                TurnWork::Dialogue(event)
+            }
+        }
+    }
+}
+
 enum Completion {
     Prompt(Option<Reply<()>>, Result<BrainInput, ControlError>),
     Proposed(Destination, Result<(), ControlError>),
@@ -45,8 +99,10 @@ pub(super) struct Owner {
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
     last_escape: Option<Instant>,
+    takeover_until: Option<Instant>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
+    active_command: Option<String>,
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
@@ -82,8 +138,10 @@ impl Owner {
             models,
             shapes: Vec::new(),
             last_escape: None,
+            takeover_until: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
+            active_command: None,
             dialogue: None,
             speech: None,
             playback: None,
@@ -115,15 +173,21 @@ impl Owner {
                 .as_ref()
                 .filter(|_| self.speech.is_some())
                 .map(|brain| brain.input.clone());
+            let has_pending = self.pending.is_some();
+            let busy = self.job.is_some() || self.playback.is_some() || has_pending;
+            let can_request = self.job.is_none();
+            let has_work = self.dialogue.is_some()
+                || self.job.is_some()
+                || self.playback.is_some()
+                || (self.speech.is_some() && !has_pending);
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                    let _ = self.events.send(SessionEvent::Error(if self.pending.is_some() {
+                    self.pause_with_error(if has_pending {
                         "Confirmation expired. The action was cancelled.".into()
                     } else {
                         ModelError::DeadlineExceeded.to_string()
-                    }));
-                    let _ = self.interrupt(Paused).await;
+                    }).await;
                 }
                 Some(input) = inputs.next() => match input {
                     Ok(event) => self.input(event).await,
@@ -137,41 +201,39 @@ impl Owner {
                     Some(control) => self.control(control).await,
                     None => break,
                 },
-                result = async { self.playback.as_mut().unwrap().await }, if self.playback.is_some() => {
-                    self.playback = None;
-                    if let Err(error) = result {
-                        let _ = self.events.send(SessionEvent::Error(error.to_string()));
-                        let _ = self.interrupt(Paused).await;
-                    }
-                }
-                (work, completion) = async { self.job.as_mut().unwrap().await }, if self.job.is_some() => {
-                    self.job = None;
-                    self.last = work.last;
-                    self.capture_request = work.capture_request;
-                    self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
-                    match (work.marker, completion) {
-                        (Some(marker), Completion::Submitted(reply, Ok(receipt))) => {
-                            self.annotate(reply, vec![marker], Some(receipt));
+                work = next_work(
+                    &mut self.dialogue,
+                    &mut self.playback,
+                    &mut self.job,
+                    &mut self.speech,
+                    audio_sink,
+                    has_pending,
+                    busy,
+                ), if has_work => match work {
+                    TurnWork::Dialogue(event) => self.brain_event(event).await,
+                    TurnWork::Playback(result) => {
+                        self.playback = None;
+                        if let Err(error) = result {
+                            self.pause_with_error(error).await;
                         }
-                        (_, completion) => self.complete(completion).await,
                     }
-                }
-                speech = async {
-                    if let Some(input) = audio_sink {
-                        // We are the only producer. Wait for space for this PCM
-                        // chunk plus the outstanding tool result and its frame.
-                        drop(input.reserve_many(3).await.ok()?);
+                    TurnWork::Job(work, completion) => {
+                        let work = *work;
+                        self.job = None;
+                        self.active_command = None;
+                        self.last = work.last;
+                        self.capture_request = work.capture_request;
+                        self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
+                        match (work.marker, completion) {
+                            (Some(marker), Completion::Submitted(reply, Ok(receipt))) => {
+                                self.annotate(reply, vec![marker], Some(receipt));
+                            }
+                            (_, completion) => self.complete(completion).await,
+                        }
                     }
-                    self.speech.as_mut().unwrap().events.next().await
+                    TurnWork::Speech(speech) => self.speech_event(speech).await,
                 },
-                    if self.speech.is_some() && self.pending.is_none() && (self.job.is_none() || self.dialogue.is_some()) => {
-                    self.speech_event(speech).await;
-                }
-                event = async { self.dialogue.as_mut().unwrap().events.next().await },
-                    if self.dialogue.is_some() && self.job.is_none() && self.pending.is_none() && self.playback.is_none() => {
-                    self.brain_event(event).await;
-                }
-                request = requests.recv(), if self.job.is_none() => match request {
+                request = requests.recv(), if can_request => match request {
                     Some(Request::Submit(queued_at, envelope, update, reply)) => {
                         let reply = Destination { queued: queued_at.elapsed(), ..reply.into() };
                         self.submit(envelope, update, reply).await;
@@ -196,7 +258,7 @@ impl Owner {
 
     async fn control(&mut self, control: Control) {
         match control {
-            Control::Confirm(id, reply) => self.confirm_review(id, reply.into()),
+            Control::Confirm(id, reply) => self.confirm_review(id, reply.into()).await,
             Control::Cancel(id, reply) => {
                 let _ = reply.send(self.cancel_review(id).await);
             }
@@ -240,7 +302,9 @@ impl Owner {
                     let _ = self.resume().await;
                 }
             }
-            OverlayEvent::ConfirmClicked(id) => self.confirm_review(id, Destination::default()),
+            OverlayEvent::ConfirmClicked(id) => {
+                self.confirm_review(id, Destination::default()).await
+            }
             OverlayEvent::CancelClicked(id) => {
                 let _ = self.cancel_review(id).await;
             }
@@ -256,6 +320,10 @@ impl Owner {
         if event.source == InputSource::Synthetic {
             return;
         }
+        // Physical events can queue while a local speech interruption drains.
+        let running = self.status.state == Running
+            || (self.status.state == Listening
+                && self.takeover_until.is_some_and(|until| event.at <= until));
         let takeover = match event.kind {
             InputKind::Key { key, pressed: true }
                 if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc") =>
@@ -274,9 +342,7 @@ impl Owner {
             }
             InputKind::Key { pressed, .. } => pressed,
             // While reviewing, the user owns the pointer and must reach the Pill.
-            InputKind::Motion { dx, dy } => {
-                self.status.state == Running && dx.hypot(dy) > self.config.deadband_px
-            }
+            InputKind::Motion { dx, dy } => running && dx.hypot(dy) > self.config.deadband_px,
             InputKind::Button {
                 pressed,
                 on_overlay,
@@ -284,7 +350,7 @@ impl Owner {
             } => pressed && !on_overlay,
             InputKind::Scroll { delta } => delta != 0,
         };
-        if takeover && matches!(self.status.state, Running | Reviewing) {
+        if takeover && (running || self.status.state == Reviewing) {
             let _ = self.interrupt(Paused).await;
         }
     }
@@ -311,6 +377,8 @@ impl Owner {
 
     fn retire_generation(&mut self) {
         self.repeats.reset();
+        self.active_command = None;
+        self.takeover_until = None;
         self.token.cancel();
         self.dialogue = None;
         self.speech = None;
@@ -319,7 +387,17 @@ impl Owner {
         self.status.generation_id += 1;
     }
 
+    fn report_error(&self, error: impl std::fmt::Display) {
+        let _ = self.events.send(SessionEvent::Error(error.to_string()));
+    }
+
+    async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
+        self.report_error(error);
+        let _ = self.interrupt(Paused).await;
+    }
+
     async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
+        let leaving_running = self.status.state == Running && state == Listening;
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
@@ -370,12 +448,23 @@ impl Owner {
                 }
             }
         }
+        if let Err(error) = &released {
+            self.report_error(error);
+        }
+        if let Err(error) = &flushed {
+            self.report_error(error);
+        }
         if (released.is_err() || flushed.is_err()) && state != Terminated {
             self.status.state = Paused;
         }
         // A replacement command draws Running in its cancellable capture job.
         if self.status.state != Running {
-            self.present().await?;
+            self.present()
+                .await
+                .inspect_err(|error| self.report_error(error))?;
+        }
+        if leaving_running {
+            self.takeover_until = Some(Instant::now());
         }
         released?;
         flushed?;
@@ -414,8 +503,8 @@ impl Owner {
     async fn complete(&mut self, completion: Completion) {
         match completion {
             Completion::Prompt(reply, result) => {
-                if result.is_err() {
-                    let _ = self.interrupt(Paused).await;
+                if let Err(error) = &result {
+                    self.pause_with_error(error).await;
                 }
                 let result = result.map(|input| self.open_brain(input));
                 if let Some(reply) = reply {
@@ -423,15 +512,20 @@ impl Owner {
                 }
             }
             Completion::Proposed(reply, result) => {
-                if result.is_err() {
-                    let _ = self.interrupt(Paused).await;
+                if let Err(error) = &result {
+                    self.pause_with_error(error).await;
                 }
                 self.respond(
                     reply,
                     result.map(|()| self.nack("Awaiting confirmation on the desktop")),
                 );
             }
-            Completion::Rechecked(reply, result) => self.rechecked(reply, result).await,
+            Completion::Rechecked(reply, result) => {
+                if let Err(error) = &result {
+                    self.report_error(error);
+                }
+                self.rechecked(reply, result).await;
+            }
             Completion::Submitted(reply, result) => {
                 if result.is_err() {
                     let _ = self.desktop.release_all_inputs().await;
@@ -458,18 +552,18 @@ impl Owner {
         }
     }
 
-    fn context(&self) -> Ctx {
+    fn context(&self, cancellation_token: CancellationToken) -> Ctx {
         Ctx {
             session_id: self.status.session_id.clone(),
             generation_id: self.status.generation_id,
             deadline: Instant::now() + self.config.model_timeout,
-            cancellation_token: self.token.child_token(),
+            cancellation_token,
         }
     }
 
     fn work(&self) -> Work {
         Work {
-            ctx: self.context(),
+            ctx: self.context(self.token.child_token()),
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
             continuous: self.models.capabilities.continuous_motor,
@@ -607,6 +701,7 @@ impl Owner {
         let mut work = self.work();
         let scene = entering.then(|| self.scene());
         let ack = self.ack();
+        self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
             let result = async {
                 if let Some(scene) = scene {
@@ -653,6 +748,7 @@ impl Owner {
         }
         scene.shapes.extend(changes);
         let mut work = self.work();
+        self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
             let result = async {
                 if !scene.shapes.is_empty() {

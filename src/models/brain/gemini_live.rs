@@ -1,6 +1,9 @@
 //! Gemini Live uses one duplex socket per open stream. Capture and playback
 //! are mono signed little-endian PCM at 16 kHz and 24 kHz respectively.
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -12,7 +15,7 @@ use super::{
     Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig,
     echo::EchoGate,
     media, tools,
-    transport::{Events, Transport, invalid_response, output, receive, send},
+    transport::{Events, Socket, Transport, invalid_response, output, receive, send},
 };
 use crate::{
     control::Update,
@@ -21,6 +24,11 @@ use crate::{
 
 const API_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const MALFORMED_CALL_LIMIT: usize = 3;
+
+impl Update {
+    pub(crate) const LIVE_TOOL_CANCELLED: &str = "Tool call cancelled";
+}
 
 #[derive(Clone)]
 pub(in crate::models) struct Live {
@@ -111,7 +119,20 @@ impl Live {
                 }
                 incoming = receive(&mut socket) => {
                     let Some(value) = incoming? else { return Ok(()) };
-                    session.receive(&ctx,&destination,&value).await?;
+                    if let (Destination::Brain(events), Some(call)) = (&destination, value.get("toolCall")) {
+                        session.interrupted = false;
+                        session.tool_calls(&ctx, events, &mut socket, call).await?;
+                        awaiting_turn = true;
+                        continue;
+                    }
+                    let invalidated = session.receive(&ctx, &destination, &value).await?;
+                    if invalidated {
+                        // An encode started for the cancelled turn must not
+                        // bind the next tool call to an obsolete desktop.
+                        encoding.clear();
+                        next_frame = Instant::now();
+                        session.scene = tools::Scene::default();
+                    }
                     if value["serverContent"]["turnComplete"] == true {
                         awaiting_turn = false;
                     }
@@ -126,7 +147,8 @@ impl Live {
                             json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}})
                         }
                         Some(BrainInput::ToolResult {command_id,result}) => {
-                            let (name, _) = session.pending.remove(&command_id).ok_or_else(invalid_response)?;
+                            // A cancellation can cross a queued local result.
+                            let Some((name, _)) = session.pending.remove(&command_id) else { continue };
                             json!({"toolResponse":{"functionResponses":[{
                                 "id":command_id,"name":name,"response":{"result":media::tool_result(result)}
                             }]}})
@@ -200,12 +222,94 @@ struct Session {
     scene: tools::Scene,
     seq: u64,
     pending: HashMap<String, (String, tools::Scene)>,
+    malformed_calls: usize,
+    interrupted: bool,
     echo: EchoGate,
     speaking: bool,
     transcript: String,
 }
 
 impl Session {
+    async fn tool_calls(
+        &mut self,
+        ctx: &Ctx,
+        events: &Events<BrainEvent>,
+        socket: &mut Socket,
+        call: &Value,
+    ) -> Result<(), ModelError> {
+        let calls = call["functionCalls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+            .ok_or_else(|| {
+                ModelError::Protocol("Expected a nonempty functionCalls array".into())
+            })?;
+        let mut ids = HashSet::new();
+        let mut batch = Vec::with_capacity(calls.len());
+        for call in calls {
+            // Without an unambiguous id and name we cannot address a response.
+            let id = call["id"].as_str().unwrap_or_default();
+            let name = call["name"].as_str().unwrap_or_default();
+            let malformed = |reason: &str| {
+                let error = ModelError::Protocol(reason.into());
+                tools::warn_rejected(name, &call["args"], &error);
+                error
+            };
+            if id.trim().is_empty() || name.trim().is_empty() {
+                return Err(malformed(
+                    "Live tool call requires a nonempty string id and name",
+                ));
+            }
+            if self.pending.contains_key(id) || !ids.insert(id) {
+                return Err(malformed("Duplicate Live tool call id"));
+            }
+            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            batch.push((id, name, tools::update(name, args)));
+        }
+
+        // Validate the entire batch before publishing actions, reserving ids or
+        // advancing the scene sequence. A retry must not repeat partial work.
+        let failures = batch
+            .iter()
+            .filter(|(_, _, update)| update.is_err())
+            .count();
+        if failures > 0 {
+            self.malformed_calls += failures;
+            let responses: Vec<_> = batch
+                .into_iter()
+                .map(|(id, name, update)| {
+                    let reason = match update {
+                        Err(error) => error.to_string(),
+                        Ok(_) => {
+                            "Skipped due to another invalid call. Retry the corrected batch.".into()
+                        }
+                    };
+                    json!({"id":id,"name":name,"response":{"error":reason}})
+                })
+                .collect();
+            send(
+                socket,
+                json!({"toolResponse":{"functionResponses":responses}}),
+            )
+            .await?;
+            if self.malformed_calls >= MALFORMED_CALL_LIMIT {
+                return Err(ModelError::Protocol(format!(
+                    "{} consecutive malformed desktop tool calls",
+                    self.malformed_calls
+                )));
+            }
+            return Ok(());
+        }
+
+        self.malformed_calls = 0;
+        for (id, name, update) in batch {
+            self.pending.insert(id.into(), (name.into(), self.scene));
+            events
+                .emit(self.scene.event(ctx, &mut self.seq, id.into(), update?))
+                .await?;
+        }
+        Ok(())
+    }
+
     // A reply can start playing well before turnComplete. Commit the previous
     // utterance before playback so a genuine interruption starts a fresh one.
     async fn finish_utterance(&mut self, events: &Events<SpeechEvent>) -> Result<(), ModelError> {
@@ -226,8 +330,12 @@ impl Session {
         ctx: &Ctx,
         destination: &Destination,
         value: &Value,
-    ) -> Result<(), ModelError> {
+    ) -> Result<bool, ModelError> {
+        let mut invalidated = false;
         let content = &value["serverContent"];
+        if content.get("modelTurn").is_some() || content.get("outputTranscription").is_some() {
+            self.interrupted = false;
+        }
         if let Some(parts) = content["modelTurn"]["parts"].as_array() {
             for part in parts {
                 if let Some(data) = part.get("inlineData") {
@@ -253,6 +361,9 @@ impl Session {
             if interrupted {
                 self.echo.interrupted();
                 if let Destination::Brain(events) = destination {
+                    self.interrupted = true;
+                    self.pending.clear();
+                    invalidated = true;
                     events.emit(BrainEvent::Interrupted).await?;
                 }
             }
@@ -281,44 +392,25 @@ impl Session {
             if let Some(text) = content["outputTranscription"]["text"].as_str() {
                 events.emit(BrainEvent::TextDelta(text.into())).await?;
             }
-            if let Some(calls) = value["toolCall"]["functionCalls"].as_array() {
-                let mut updates = Vec::new();
-                for call in calls {
-                    let id = call["id"].as_str().ok_or_else(invalid_response)?;
-                    let name = call["name"].as_str().ok_or_else(invalid_response)?;
-                    if id.is_empty()
-                        || self
-                            .pending
-                            .insert(id.into(), (name.into(), self.scene))
-                            .is_some()
-                    {
-                        return Err(invalid_response());
-                    }
-                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                    updates.push((id.to_owned(), tools::update(name, args)?));
-                }
-                for (id, update) in updates {
-                    events
-                        .emit(self.scene.event(ctx, &mut self.seq, id, update))
-                        .await?;
-                }
-            }
             if let Some(ids) = value["toolCallCancellation"]["ids"].as_array() {
                 for id in ids {
                     let id = id.as_str().ok_or_else(invalid_response)?;
                     if let Some((_, original)) = self.pending.remove(id) {
-                        let update = Update::Cancelled("Tool call cancelled".into());
+                        invalidated = true;
+                        let update = Update::Cancelled(Update::LIVE_TOOL_CANCELLED.into());
                         events
                             .emit(original.event(ctx, &mut self.seq, id.into(), update))
                             .await?;
                     }
                 }
             }
-            if content["turnComplete"] == true {
+            // An interrupted turn still gets a turnComplete. Its replacement
+            // has already started sending PCM on this socket.
+            if content["turnComplete"] == true && !std::mem::take(&mut self.interrupted) {
                 events.emit(BrainEvent::Finished).await?;
             }
         }
-        Ok(())
+        Ok(invalidated)
     }
 }
 

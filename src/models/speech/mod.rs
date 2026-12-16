@@ -4,10 +4,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 
-use super::{
-    Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent,
-    brain::transport::output,
-};
+use super::{Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent};
 
 /// Already-transcribed input bypasses STT. Speech::open accepts only PCM, so
 /// passthrough also forwards raw audio unchanged for an audio-capable brain.
@@ -31,13 +28,18 @@ impl Speech for Disabled {
 }
 
 impl Speech for Passthrough {
-    fn open(&self, ctx: Ctx, mut pcm: Input<Pcm>) -> Output<SpeechEvent> {
-        output(ctx, move |events| async move {
-            while let Some(frame) = pcm.next().await {
-                events.emit(SpeechEvent::Audio(frame)).await?;
+    fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
+        futures::stream::unfold(Some((ctx.cancellation_token, pcm)), |state| async move {
+            let (cancel, mut pcm) = state?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Some((Err(ModelError::Cancelled), None)),
+                frame = pcm.next() => {
+                    frame.map(|audio| (Ok(SpeechEvent::Audio(audio)), Some((cancel, pcm))))
+                }
             }
-            Ok(())
         })
+        .boxed()
     }
 }
 

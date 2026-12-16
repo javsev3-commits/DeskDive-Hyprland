@@ -7,18 +7,20 @@ use std::{
 };
 
 use deskdive::{
+    audio::{AudioBackend, AudioError, Pcm},
     control::*,
     desktop::{
         CaptureRequest, DesktopError, InputEvent, InputKind, InputSource, MouseButton, NormPoint,
         PointerState, Primitive,
     },
     models::{
-        BrainEvent, BrainInput, ModelCapabilities, ModelError, MotorEvent, MotorGoal, MotorStatus,
-        Target, TimedPointerState, Verdict,
+        BrainEvent, BrainInput, Ctx, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
+        MotorGoal, MotorStatus, ProfileConfig, Target, TimedPointerState, Verdict,
     },
     overlay::{OverlayEvent, OverlayShape, PillState},
     ui_copy::ERR_DRIFT_CANCELLED,
 };
+use futures::{future::BoxFuture, stream::BoxStream};
 use tokio::time::{Instant, timeout};
 
 use support::*;
@@ -79,6 +81,67 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
             .unwrap()
             .ends_with(&["hide", "observe", "restore", "hide", "observe", "restore"])
     );
+}
+
+fn duplex_harness() -> Arc<Harness> {
+    Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            speech_input: true,
+            brain_audio_input: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
+    for phase in ["voice", "command", "proposal", "confirmation"] {
+        let io = duplex_harness();
+        let control = io.start().await;
+        let mut events = control.events().await.unwrap();
+        let fail_capture = || io.fail_capture.store(true, Ordering::Relaxed);
+        let result = match phase {
+            "voice" => {
+                fail_capture();
+                io.microphones.lock().unwrap()[0]
+                    .unbounded_send(vec![8])
+                    .unwrap();
+                None
+            }
+            "command" => {
+                fail_capture();
+                control.command("go".into()).await.err()
+            }
+            "proposal" => {
+                fail_capture();
+                submit(&control, delete()).await.err()
+            }
+            _ => {
+                let id = review(&control, delete()).await;
+                fail_capture();
+                control.confirm_review(id).await.err()
+            }
+        };
+        if phase != "voice" {
+            assert!(matches!(
+                result,
+                Some(ControlError::Desktop(DesktopError::Unavailable(_)))
+            ));
+        }
+        until_state(&control, SessionState::Paused).await;
+        let mut errors = Vec::new();
+        loop {
+            match events.try_recv().unwrap() {
+                SessionEvent::State(SessionState::Paused) => break,
+                SessionEvent::Error(error) => errors.push(error),
+                _ => {}
+            }
+        }
+        assert_eq!(errors, ["Desktop unavailable: missing monitor"], "{phase}");
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert!(io.brains.lock().unwrap().is_empty());
+    }
 }
 
 fn semantic(intent: &str, target: &str) -> Update {
@@ -1053,14 +1116,7 @@ async fn final_speech_starts_brain_and_review_returns_only_the_confirmed_tool_re
 
 #[tokio::test]
 async fn duplex_speech_forwards_pcm_and_barge_in_flushes_playback() {
-    let io = Arc::new(Harness {
-        capabilities: ModelCapabilities {
-            speech_input: true,
-            brain_audio_input: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let io = duplex_harness();
     let control = io.start().await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send(vec![9, 8]).unwrap();
@@ -1091,6 +1147,442 @@ async fn duplex_speech_forwards_pcm_and_barge_in_flushes_playback() {
             .iter()
             .all(|t| t.is_cancelled())
     );
+}
+
+#[tokio::test]
+async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
+    let io = duplex_harness();
+    let control = io.start().await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![8]).unwrap();
+    until_inputs(&io, 2).await;
+    let before = control.status().await.unwrap();
+    let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
+    brain.unbounded_send(BrainEvent::Audio(vec![4])).unwrap();
+    until_logged(&io, "play").await;
+    // The server hears the start of the utterance before reporting interruption.
+    mic.unbounded_send(vec![6]).unwrap();
+    until_inputs(&io, 3).await;
+    io.trace.lock().unwrap().clear();
+    let mut events = control.events().await.unwrap();
+    brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    until_logged(&io, "flush").await;
+    let after = control.status().await.unwrap();
+    assert_eq!(after.state, SessionState::Running);
+    assert!(events.try_recv().is_err());
+    assert!(!ctx.cancellation_token.is_cancelled());
+    assert!(after.generation_id > before.generation_id);
+    assert_eq!(after.observation_id, None);
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
+    mic.unbounded_send(vec![7]).unwrap();
+    until_inputs(&io, 4).await;
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    assert_eq!(io.microphones.lock().unwrap().len(), 1);
+    assert!(matches!(&io.brain_inputs.lock().unwrap()[2..],
+        [BrainInput::Audio(first), BrainInput::Audio(rest)] if first == &[6] && rest == &[7]));
+    assert!(matches!(
+        control
+            .submit(
+                envelope(&before),
+                Update::Ready(Action::Text("late".into()))
+            )
+            .await,
+        Ok(ResultMsg::Nack { .. })
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+    io.physical(key("Key"));
+    until_state(&control, SessionState::Paused).await;
+    assert!(ctx.cancellation_token.is_cancelled());
+    assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
+}
+
+#[tokio::test]
+async fn brain_barge_in_without_a_microphone_returns_to_ready() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("first".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
+    io.trace.lock().unwrap().clear();
+    brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    until_logged(&io, "flush").await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert!(ctx.cancellation_token.is_cancelled());
+    control.command("next".into()).await.unwrap();
+    until_inputs(&io, 4).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_interruption_or_tool_cancellation_preempts_a_blocked_action() {
+    for cancel_tool in [false, true] {
+        let io = duplex_harness();
+        let control = io.start().await;
+        control.command("go".into()).await.unwrap();
+        until_inputs(&io, 2).await;
+        let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
+        let mut envelope = envelope(&control.status().await.unwrap());
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: envelope.clone(),
+                update: Update::Ready(Action::Text("slow".into())),
+            })
+            .unwrap();
+        until_logged(&io, "holding").await;
+        let token = io.tokens.lock().unwrap()[0].clone();
+        let mut events = control.events().await.unwrap();
+        brain
+            .unbounded_send(BrainEvent::TextDelta("stale".into()))
+            .unwrap();
+        brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: Envelope {
+                    command_id: "queued".into(),
+                    seq: envelope.seq + 1,
+                    ..envelope.clone()
+                },
+                update: Update::Ready(Action::Text("stale".into())),
+            })
+            .unwrap();
+        envelope.seq += 2;
+        brain
+            .unbounded_send(if cancel_tool {
+                BrainEvent::Update {
+                    envelope,
+                    update: Update::Cancelled("Tool call cancelled".into()),
+                }
+            } else {
+                BrainEvent::Interrupted
+            })
+            .unwrap();
+        timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        assert!(!ctx.cancellation_token.is_cancelled());
+        assert!(!io.trace.lock().unwrap().contains(&"play"));
+        assert!(events.try_recv().is_err());
+        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_brain_events_resume_in_order_after_a_busy_job() {
+    let io = duplex_harness();
+    let control = io.start().await;
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let mut events = control.events().await.unwrap();
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    queue_brain_update(
+        &io,
+        &control,
+        Update::Ready(Action::Wait(Duration::from_secs(1))),
+    )
+    .await;
+    for text in ["one", "two", "three"] {
+        brain
+            .unbounded_send(BrainEvent::TextDelta(text.into()))
+            .unwrap();
+    }
+    tokio::task::yield_now().await;
+    assert!(events.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for expected in ["one", "two", "three"] {
+        assert!(matches!(events.recv().await, Ok(SessionEvent::Text(s)) if s == expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overfull_queue_cannot_hide_a_withdrawal_and_allow_confirmation() {
+    let io = duplex_harness();
+    let control = io.start().await;
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    queue_brain_update(&io, &control, delete()).await;
+    let waiting = until_state(&control, SessionState::Reviewing).await;
+    let mut events = control.events().await.unwrap();
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    for _ in 0..257 {
+        brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+    }
+    brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    assert!(
+        matches!(events.recv().await, Ok(SessionEvent::Error(error)) if error.contains("queued events"))
+    );
+    // Remote brain failures must never dismiss a pending human review.
+    assert_eq!(control.status().await.unwrap(), waiting);
+    assert_eq!(
+        control
+            .confirm_review(waiting.review_id.unwrap())
+            .await
+            .unwrap(),
+        ResultMsg::Failed("Tool call cancelled before confirmation".into())
+    );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_brain_cancellation_still_pauses_an_audio_capable_gateway() {
+    let io = duplex_harness();
+    let control = io.start().await;
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    queue_brain_update(&io, &control, Update::Cancelled("abort".into())).await;
+    until_state(&control, SessionState::Paused).await;
+    assert!(
+        io.brains.lock().unwrap()[0]
+            .0
+            .cancellation_token
+            .is_cancelled()
+    );
+}
+
+#[tokio::test]
+async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
+    for (interrupted, simultaneous_confirm) in [(false, false), (true, false), (false, true)] {
+        let io = duplex_harness();
+        let control = io.start().await;
+        control.command("go".into()).await.unwrap();
+        until_inputs(&io, 2).await;
+        let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
+        let mut header = envelope(&control.status().await.unwrap());
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: header.clone(),
+                update: delete(),
+            })
+            .unwrap();
+        let waiting = until_state(&control, SessionState::Reviewing).await;
+        header.seq += 1;
+        brain
+            .unbounded_send(BrainEvent::TextDelta("queued".into()))
+            .unwrap();
+        brain
+            .unbounded_send(if interrupted {
+                BrainEvent::Interrupted
+            } else {
+                BrainEvent::Update {
+                    envelope: header,
+                    update: Update::Cancelled("Tool call cancelled".into()),
+                }
+            })
+            .unwrap();
+        if !simultaneous_confirm {
+            tokio::task::yield_now().await;
+            assert_eq!(control.status().await.unwrap(), waiting);
+            assert!(!ctx.cancellation_token.is_cancelled());
+        }
+        assert_eq!(
+            control
+                .confirm_review(waiting.review_id.unwrap())
+                .await
+                .unwrap(),
+            ResultMsg::Failed("Tool call cancelled before confirmation".into())
+        );
+        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert!(ctx.cancellation_token.is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn unrelated_tool_cancellation_cannot_withdraw_a_local_or_different_review() {
+    for local in [false, true] {
+        let io = duplex_harness();
+        let control = io.start().await;
+        control.command("go".into()).await.unwrap();
+        until_inputs(&io, 2).await;
+        let id = if local {
+            review(&control, delete()).await
+        } else {
+            queue_brain_update(&io, &control, delete()).await;
+            until_state(&control, SessionState::Reviewing)
+                .await
+                .review_id
+                .unwrap()
+        };
+        let (_, brain) = io.brains.lock().unwrap()[0].clone();
+        let mut queued = envelope(&control.status().await.unwrap());
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: queued.clone(),
+                update: Update::Ready(Action::Text("withdrawn".into())),
+            })
+            .unwrap();
+        queued.seq += 1;
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: queued,
+                update: Update::Cancelled("Tool call cancelled".into()),
+            })
+            .unwrap();
+        if local {
+            brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+        }
+        assert!(matches!(
+            control.confirm_review(id).await,
+            Ok(ResultMsg::Executed { .. })
+        ));
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        assert_eq!(
+            io.brain_inputs.lock().unwrap().len(),
+            if local { 2 } else { 4 }
+        );
+    }
+}
+
+struct StalledAudio {
+    io: Arc<Harness>,
+    capture: Events<Result<Pcm, AudioError>>,
+    fail_flush: bool,
+}
+
+impl AudioBackend for StalledAudio {
+    fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+        Box::pin(self.capture.stream())
+    }
+    fn play_24k(&self, _: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+        self.io.log("play");
+        Box::pin(std::future::pending())
+    }
+    fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
+        Box::pin(async {
+            self.io.log("flushing");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.fail_flush {
+                return Err(AudioError::Playback("device lost".into()));
+            }
+            Ok(())
+        })
+    }
+    fn is_playing(&self) -> bool {
+        false
+    }
+}
+
+async fn with_stalled_audio(
+    io: &Arc<Harness>,
+    fail_flush: bool,
+) -> (ControlHandle, Arc<StalledAudio>) {
+    let audio = Arc::new(StalledAudio {
+        io: io.clone(),
+        capture: Events::default(),
+        fail_flush,
+    });
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(audio.clone()),
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    (control, audio)
+}
+
+#[tokio::test(start_paused = true)]
+async fn physical_input_during_local_speech_cleanup_still_takes_over() {
+    for kind in [
+        key("Key"),
+        InputKind::Motion { dx: 10., dy: 0. },
+        InputKind::Button {
+            button: MouseButton::Left,
+            pressed: true,
+            on_overlay: false,
+        },
+        InputKind::Scroll { delta: 1 },
+    ] {
+        let io = Arc::new(Harness {
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let (control, audio) = with_stalled_audio(&io, false).await;
+        audio.capture.push(Ok(vec![3]));
+        until_inputs(&io, 2).await;
+        audio.capture.push(Ok(vec![1]));
+        until_logged(&io, "flushing").await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        io.physical(kind);
+        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        assert!(
+            io.brains.lock().unwrap()[0]
+                .0
+                .cancellation_token
+                .is_cancelled()
+        );
+        assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn microphone_capture_errors_reach_subscribers_but_normal_eof_is_quiet() {
+    let io = duplex_harness();
+    let (control, audio) = with_stalled_audio(&io, false).await;
+    let mut events = control.events().await.unwrap();
+    audio
+        .capture
+        .push(Err(AudioError::Capture("device lost".into())));
+    until_state(&control, SessionState::Ready).await;
+    assert!(
+        matches!(events.try_recv(), Ok(SessionEvent::Error(s)) if s == "Audio capture failed: device lost")
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::State(SessionState::Ready))
+    ));
+    assert!(events.try_recv().is_err());
+
+    let io = duplex_harness();
+    let control = io.start().await;
+    let mut events = control.events().await.unwrap();
+    io.microphones.lock().unwrap().clear();
+    until_state(&control, SessionState::Ready).await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::State(SessionState::Ready))
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_flush_during_barge_in_reports_the_backend_error_and_stays_paused() {
+    let io = duplex_harness();
+    let (control, audio) = with_stalled_audio(&io, true).await;
+    audio.capture.push(Ok(vec![8]));
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+    until_logged(&io, "play").await;
+    let mut events = control.events().await.unwrap();
+    brain.unbounded_send(BrainEvent::Audio(vec![43])).unwrap();
+    brain
+        .unbounded_send(BrainEvent::TextDelta("stale".into()))
+        .unwrap();
+    brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap(),
+        SessionEvent::Error(error) if error == "Audio playback failed: device lost"
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Ok(SessionEvent::State(SessionState::Paused))
+    ));
+    assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1427,14 +1919,7 @@ async fn fragments_do_not_inject_and_cancellation_and_stop_invalidate_the_genera
 
 #[tokio::test(start_paused = true)]
 async fn duplex_audio_cannot_displace_an_outstanding_tool_result() {
-    let io = Arc::new(Harness {
-        capabilities: ModelCapabilities {
-            speech_input: true,
-            brain_audio_input: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let io = duplex_harness();
     let control = io.start().await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send(vec![9]).unwrap();
@@ -1524,4 +2009,441 @@ async fn post_action_capture_failure_invalidates_the_old_frame_without_repeating
             .unwrap()
             .ends_with(&["hide", "observe", "restore"])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn targeted_live_cancellation_prunes_deferred_call_without_interrupting_active_call() {
+    let io = duplex_harness();
+    let control = io.start().await;
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let header_a = envelope(&control.status().await.unwrap());
+    let header_b = Envelope {
+        command_id: "command-b".into(),
+        seq: header_a.seq + 1,
+        ..header_a.clone()
+    };
+    let cancel_b = Envelope {
+        seq: header_a.seq + 2,
+        ..header_b.clone()
+    };
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header_a.clone(),
+            update: Update::Ready(Action::Wait(Duration::from_secs(1))),
+        })
+        .unwrap();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header_b,
+            update: Update::Ready(Action::Text("never".into())),
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: cancel_b,
+            update: Update::Cancelled("Tool call cancelled".into()),
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    until_inputs(&io, 4).await;
+    let inputs = io.brain_inputs.lock().unwrap();
+    assert!(inputs.iter().any(|item| matches!(
+        item,
+        BrainInput::ToolResult { command_id, result: ResultMsg::Executed { .. } }
+            if command_id == &header_a.command_id
+    )));
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn idle_speech_wins_over_simultaneous_brain_completion() {
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            speech_input: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let _control = io.start().await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![3]).unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    // Both streams become ready while the owner is idle: speech must win so
+    // the new utterance starts instead of being dropped by generation retirement.
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    mic.unbounded_send(vec![3]).unwrap();
+    timeout(Duration::from_secs(2), until_inputs(&io, 4))
+        .await
+        .expect("idle speech must not be dropped by simultaneous BrainEvent::Finished");
+    assert_eq!(io.brains.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadline() {
+    let expired = Ctx {
+        session_id: "p".into(),
+        generation_id: 1,
+        deadline: Instant::now() - Duration::from_secs(1),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+    };
+    let cancel = expired.cancellation_token.clone();
+    let pass = deskdive::models::speech::build(
+        &ProfileConfig {
+            adapter: "passthrough".into(),
+            model: None,
+            endpoint: None,
+            api_key_env: None,
+            thinking: None,
+            reasoning_effort: None,
+        },
+        None,
+    )
+    .unwrap();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut stream = pass.open(expired, Box::pin(rx));
+    tx.unbounded_send(vec![7, 8]).unwrap();
+    assert_eq!(
+        futures::TryStreamExt::try_next(&mut stream).await.unwrap(),
+        Some(deskdive::models::SpeechEvent::Audio(vec![7, 8]))
+    );
+    cancel.cancel();
+    assert!(matches!(
+        futures::TryStreamExt::try_next(&mut stream).await,
+        Err(ModelError::Cancelled)
+    ));
+
+    struct SpeechDeadlineRecorder {
+        io: Arc<Harness>,
+        deadlines: Arc<std::sync::Mutex<Vec<Instant>>>,
+    }
+    impl deskdive::models::Speech for SpeechDeadlineRecorder {
+        fn open(
+            &self,
+            ctx: Ctx,
+            input: deskdive::models::Input<Pcm>,
+        ) -> deskdive::models::Output<deskdive::models::SpeechEvent> {
+            self.deadlines.lock().unwrap().push(ctx.deadline);
+            self.io.open(ctx, input)
+        }
+    }
+    let io = duplex_harness();
+    let deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cfg = config();
+    let max_expected = Instant::now() + cfg.model_timeout + Duration::from_secs(5);
+    let _control = start_control(
+        cfg,
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            speech: Arc::new(SpeechDeadlineRecorder {
+                io: io.clone(),
+                deadlines: deadlines.clone(),
+            }),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let recorded = *deadlines.lock().unwrap().first().unwrap();
+    assert!(
+        recorded <= max_expected,
+        "speech deadline must remain bounded near model_timeout"
+    );
+}
+
+#[tokio::test]
+async fn brain_error_during_local_review_reports_error_without_cancelling_review() {
+    type BrainFeed = futures::channel::mpsc::UnboundedSender<Result<BrainEvent, ModelError>>;
+    struct FailBrain {
+        tx: Arc<std::sync::Mutex<Option<BrainFeed>>>,
+    }
+    impl deskdive::models::Brain for FailBrain {
+        fn open(
+            &self,
+            _ctx: Ctx,
+            _input: deskdive::models::Input<BrainInput>,
+        ) -> deskdive::models::Output<BrainEvent> {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            *self.tx.lock().unwrap() = Some(tx);
+            Box::pin(rx)
+        }
+    }
+    let io = Arc::new(Harness::default());
+    let brain_tx = Arc::new(std::sync::Mutex::new(None));
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            speech: io.clone(),
+            brain: Arc::new(FailBrain {
+                tx: brain_tx.clone(),
+            }),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    control.command("open".into()).await.unwrap();
+    until_state(&control, SessionState::Running).await;
+    while brain_tx.lock().unwrap().is_none() {
+        tokio::task::yield_now().await;
+    }
+    let id = review(&control, delete()).await;
+    let mut events = control.events().await.unwrap();
+    brain_tx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .unbounded_send(Err(ModelError::Transport("network dropped".into())))
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Ok(SessionEvent::Error(msg)) if msg.contains("network dropped")
+    ));
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+    assert!(matches!(
+        control.confirm_review(id).await,
+        Ok(ResultMsg::Executed { .. })
+    ));
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call() {
+    struct GatedPlaybackAudio {
+        io: Arc<Harness>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    impl AudioBackend for GatedPlaybackAudio {
+        fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+            self.io.capture_16k()
+        }
+        fn play_24k(&self, _: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+            let io = self.io.clone();
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                io.log("play");
+                gate.notified().await;
+                Ok(())
+            })
+        }
+        fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
+            self.io.flush_playback()
+        }
+        fn is_playing(&self) -> bool {
+            false
+        }
+    }
+
+    let io = duplex_harness();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let audio = Arc::new(GatedPlaybackAudio {
+        io: io.clone(),
+        gate: gate.clone(),
+    });
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(audio),
+        ModelBundle {
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+    until_logged(&io, "play").await;
+    io.trace.lock().unwrap().clear();
+
+    let mut header_a = envelope(&control.status().await.unwrap());
+    header_a.command_id = "call-a".into();
+    let header_b = Envelope {
+        command_id: "call-b".into(),
+        seq: header_a.seq + 1,
+        ..header_a.clone()
+    };
+    let cancel_b = Envelope {
+        seq: header_a.seq + 2,
+        ..header_b.clone()
+    };
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header_a,
+            update: Update::Ready(Action::Text("keep".into())),
+        })
+        .unwrap();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header_b,
+            update: Update::Ready(Action::Text("drop".into())),
+        })
+        .unwrap();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: cancel_b,
+            update: Update::Cancelled("Tool call cancelled".into()),
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(!io.trace.lock().unwrap().contains(&"flush"));
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+    gate.notify_waiters();
+    until_inputs(&io, 4).await;
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    assert!(matches!(
+        &io.applied.lock().unwrap()[0].1,
+        Primitive::Text(text) if text == "keep"
+    ));
+}
+
+#[tokio::test]
+async fn brain_finished_preserves_active_microphone_recognizer() {
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            speech_input: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let control = io.start().await;
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![3]).unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    until_state(&control, SessionState::Listening).await;
+    assert_eq!(io.microphones.lock().unwrap().len(), 1);
+    assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
+    mic.unbounded_send(vec![3]).unwrap();
+    until_inputs(&io, 4).await;
+    assert_eq!(io.brains.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
+    struct GatedAudio {
+        io: Arc<Harness>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    impl AudioBackend for GatedAudio {
+        fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+            self.io.capture_16k()
+        }
+        fn play_24k(&self, _: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+            let io = self.io.clone();
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                io.log("play");
+                gate.notified().await;
+                Ok(())
+            })
+        }
+        fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
+            self.io.flush_playback()
+        }
+        fn is_playing(&self) -> bool {
+            false
+        }
+    }
+    struct ClosingBrain {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        drop_first: Arc<tokio::sync::Notify>,
+    }
+    impl deskdive::models::Brain for ClosingBrain {
+        fn open(
+            &self,
+            _ctx: Ctx,
+            mut input: deskdive::models::Input<BrainInput>,
+        ) -> deskdive::models::Output<BrainEvent> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let drop_first = self.drop_first.clone();
+            if call == 0 {
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                tokio::spawn(async move {
+                    let _ = futures::StreamExt::next(&mut input).await;
+                    let _ = tx.unbounded_send(Ok(BrainEvent::Audio(vec![42])));
+                    drop_first.notified().await;
+                    drop(input);
+                    drop(tx);
+                });
+                Box::pin(rx)
+            } else {
+                tokio::spawn(async move {
+                    while futures::StreamExt::next(&mut input).await.is_some() {}
+                });
+                Box::pin(futures::stream::pending())
+            }
+        }
+    }
+
+    let io = duplex_harness();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let drop_first = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(Arc::new(GatedAudio {
+            io: io.clone(),
+            gate: gate.clone(),
+        })),
+        ModelBundle {
+            speech: io.clone(),
+            brain: Arc::new(ClosingBrain {
+                calls: calls.clone(),
+                drop_first: drop_first.clone(),
+            }),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![8]).unwrap();
+    until_logged(&io, "play").await;
+    drop_first.notify_waiters();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+    gate.notify_waiters();
+    until_state(&control, SessionState::Listening).await;
+    assert_eq!(io.microphones.lock().unwrap().len(), 1);
+    assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
+
+    mic.unbounded_send(vec![9]).unwrap();
+    until_state(&control, SessionState::Running).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
