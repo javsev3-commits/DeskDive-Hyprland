@@ -11,8 +11,12 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool, mpsc},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -25,38 +29,60 @@ const MAX_REPLY: u64 = 1 << 20;
 
 type Grab = fn(&WaylandMonitor) -> Result<RgbaImage, DesktopError>;
 
-#[derive(Clone)]
 pub(super) struct Hyprland {
     socket: PathBuf,
-    /// Whether the monitors in the driver's snapshot came from Hyprland.
-    pub typed: Arc<AtomicBool>,
+    /// Whether this driver's own snapshot came from Hyprland. Copied by
+    /// `Clone`, so one observation cannot flip another's capture mode.
+    pub typed: AtomicBool,
+    /// Shared only so a degrade is logged once per session, not per clone.
+    pub(super) degraded: Arc<AtomicBool>,
     grab: Grab,
 }
 
+impl Clone for Hyprland {
+    fn clone(&self) -> Self {
+        Self {
+            socket: self.socket.clone(),
+            typed: AtomicBool::new(self.typed.load(Ordering::Relaxed)),
+            degraded: Arc::clone(&self.degraded),
+            grab: self.grab,
+        }
+    }
+}
+
 impl Hyprland {
-    /// `None` outside a Hyprland session, or when its socket is gone.
+    /// `None` outside a Hyprland session, or when its socket is not the
+    /// compositor on `WAYLAND_DISPLAY`.
     pub fn from_env() -> Option<Self> {
         Self::from_vars(
             std::env::var_os("XDG_RUNTIME_DIR"),
             std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+            std::env::var_os("WAYLAND_DISPLAY"),
         )
     }
 
     fn from_vars(
         runtime: Option<std::ffi::OsString>,
         signature: Option<std::ffi::OsString>,
+        wayland_display: Option<std::ffi::OsString>,
     ) -> Option<Self> {
-        let socket = PathBuf::from(runtime?)
-            .join("hypr")
-            .join(signature?)
-            .join(".socket.sock");
-        socket.exists().then(|| Self::at(socket, grim_output))
+        let dir = PathBuf::from(runtime?).join("hypr").join(signature?);
+        let socket = dir.join(".socket.sock");
+        if !socket.exists() {
+            return None;
+        }
+        // A nested compositor keeps the parent's signature and sets its own
+        // `WAYLAND_DISPLAY`. The lock's second line is the socket Hyprland
+        // is serving; typed capture is only for that display.
+        lock_matches_display(&dir.join("hyprland.lock"), &wayland_display?)
+            .then(|| Self::at(socket, grim_output))
     }
 
     pub(super) fn at(socket: PathBuf, grab: Grab) -> Self {
         Self {
             socket,
-            typed: Arc::new(AtomicBool::new(true)),
+            typed: AtomicBool::new(true),
+            degraded: Arc::new(AtomicBool::new(false)),
             grab,
         }
     }
@@ -141,42 +167,78 @@ pub(super) fn single_monitor(typed: &[WaylandMonitor]) -> WaylandMonitor {
     }
 }
 
-/// `grim` arguments selecting one output at its native size. grim's own
-/// scaling never goes below 1.0, so a smaller output scale has to be passed.
+/// `grim` arguments selecting one output at its native size.
+///
+/// grim's image is `logical_size * scale`, and it will not apply a scale
+/// below 1 unless `-s` asks. The factor is native/logical, so a 1920×1080
+/// output whose layout is 2880×1620 is captured at 1920×1080. The printed
+/// two-decimal scale (0.67 for 2/3) is not that factor: `-s 0.67` comes out
+/// near 1930×1085 and the size check rejects it.
 fn grim_args(monitor: &WaylandMonitor) -> Vec<String> {
     let mut args = vec!["-o".into(), monitor.info.id.clone()];
-    if monitor.info.scale_factor < 1.0 {
-        args.extend(["-s".into(), monitor.info.scale_factor.to_string()]);
+    if let Some(scale) = grim_scale_arg(monitor) {
+        args.extend(["-s".into(), scale]);
     }
     args
+}
+
+fn grim_scale_arg(monitor: &WaylandMonitor) -> Option<String> {
+    let logical_w = monitor.logical.width;
+    let logical_h = monitor.logical.height;
+    let native_w = monitor.info.bounds.width;
+    let native_h = monitor.info.bounds.height;
+    if logical_w == 0 || logical_h == 0 {
+        return None;
+    }
+    let scale = f64::from(native_w) / f64::from(logical_w);
+    if !scale.is_finite() || scale >= 1.0 {
+        return None;
+    }
+    Some(format_grim_scale(
+        logical_w, logical_h, native_w, native_h, scale,
+    ))
+}
+
+/// Shortest decimal grim's `strtod` turns back into a factor whose truncated
+/// `logical * scale` is the native size on both axes.
+fn format_grim_scale(lw: u32, lh: u32, nw: u32, nh: u32, mut scale: f64) -> String {
+    let produced = |logical: u32, factor: f64| (f64::from(logical) * factor).trunc() as u32;
+    let fits = |factor: f64| produced(lw, factor) == nw && produced(lh, factor) == nh;
+    for _ in 0..8 {
+        if fits(scale) {
+            break;
+        }
+        scale = scale.next_up();
+    }
+    for digits in 1..=17 {
+        let text = format!("{scale:.digits$}");
+        if text.parse::<f64>().ok().is_some_and(fits) {
+            return text;
+        }
+    }
+    format!("{scale:.17}")
 }
 
 fn grim_output(monitor: &WaylandMonitor) -> Result<RgbaImage, DesktopError> {
     grim_capture(&grim_args(monitor))
 }
 
-/// The whole exchange runs on its own thread so that even a connect to a
-/// wedged compositor cannot hold the caller past `timeout`.
+/// The whole exchange runs on its own thread and shares one deadline, so a
+/// stalled accept queue cannot block that thread past `timeout` and a slow
+/// connect does not get a fresh timeout for the reply.
 fn request_within(
     socket: &std::path::Path,
     command: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, DesktopError> {
+    let deadline = Instant::now() + timeout;
     let (done, answer) = mpsc::channel();
     let (socket, request) = (socket.to_path_buf(), command.to_owned());
     std::thread::spawn(move || {
-        let exchange = || -> std::io::Result<Vec<u8>> {
-            let mut stream = UnixStream::connect(socket)?;
-            stream.set_write_timeout(Some(timeout))?;
-            stream.set_read_timeout(Some(timeout))?;
-            stream.write_all(request.as_bytes())?;
-            let mut reply = Vec::new();
-            stream.take(MAX_REPLY).read_to_end(&mut reply)?;
-            Ok(reply)
-        };
-        let _ = done.send(exchange());
+        let _ = done.send(exchange_until(&socket, &request, deadline));
     });
-    match answer.recv_timeout(timeout) {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    match answer.recv_timeout(wait) {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(e)) => Err(DesktopError::Unavailable(format!(
             "Hyprland {command}: {e}"
@@ -186,6 +248,191 @@ fn request_within(
             timeout.as_secs_f32()
         ))),
     }
+}
+
+fn exchange_until(
+    socket: &std::path::Path,
+    request: &str,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    let mut stream = connect_until(socket, deadline)?;
+    let remaining = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    };
+    let Some(left) = remaining() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Hyprland socket timed out",
+        ));
+    };
+    stream.set_write_timeout(Some(left))?;
+    stream.write_all(request.as_bytes())?;
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if reply.len() as u64 >= MAX_REPLY {
+            break;
+        }
+        let Some(left) = remaining() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Hyprland socket timed out",
+            ));
+        };
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = (MAX_REPLY as usize).saturating_sub(reply.len());
+                reply.extend_from_slice(&buf[..n.min(room)]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Hyprland socket timed out",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(reply)
+}
+
+fn connect_until(path: &std::path::Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `socket` just returned this descriptor and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (addr, len) = unix_addr(path)?;
+    // A full accept queue blocks inside connect(). SO_SNDTIMEO is the wait
+    // Linux applies to that call, so the connect shares the exchange deadline
+    // instead of sitting in a detached thread forever.
+    loop {
+        set_sock_timeout(&fd, libc::SO_SNDTIMEO, deadline)?;
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                len,
+            )
+        };
+        if rc == 0 {
+            return Ok(UnixStream::from(fd));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::EISCONN) {
+            return Ok(UnixStream::from(fd));
+        }
+        if err.kind() == std::io::ErrorKind::TimedOut
+            || matches!(
+                err.raw_os_error(),
+                Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK || code == libc::ETIMEDOUT
+            )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Hyprland socket connect timed out",
+            ));
+        }
+        return Err(err);
+    }
+}
+
+fn set_sock_timeout(
+    fd: &impl std::os::fd::AsRawFd,
+    opt: libc::c_int,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Hyprland socket timed out",
+        ));
+    }
+    let tv = libc::timeval {
+        tv_sec: remaining.as_secs() as libc::time_t,
+        tv_usec: remaining.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: `tv` is a valid timeval and outlives this call. `opt` is a
+    // socket timeout option and `fd` is an open socket.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            &tv as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unix_addr(path: &std::path::Path) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid Hyprland socket path",
+        ));
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Hyprland socket path is too long",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &byte) in bytes.iter().enumerate() {
+        addr.sun_path[i] = byte as libc::c_char;
+    }
+    let len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    Ok((addr, len))
+}
+
+/// `hyprland.lock` is `pid\n<wayland socket>\n`. The socket has to be the
+/// display this process is on, not a parent Hyprland a nested compositor inherited.
+fn lock_matches_display(lock: &std::path::Path, wayland_display: &std::ffi::OsStr) -> bool {
+    let Ok(text) = std::fs::read_to_string(lock) else {
+        return false;
+    };
+    let Some(socket) = text
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let display = wayland_display.to_string_lossy();
+    let display = display.trim();
+    if display.is_empty() {
+        return false;
+    }
+    let name = std::path::Path::new(display)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(display);
+    socket == display || socket == name
 }
 
 #[derive(Deserialize)]
@@ -242,8 +489,8 @@ fn parse<T: serde::de::DeserializeOwned>(what: &str, reply: &[u8]) -> Result<T, 
         .map_err(|e| DesktopError::Backend(format!("Hyprland {what}: {e}")))
 }
 
-/// Hyprland prints scales with two decimals, so the real one can be this much
-/// larger than what it reports.
+/// Hyprland prints scales with two decimals, so an estimate that is not a
+/// clean divisor can be this much short of the real scale.
 const SCALE_ROUNDING: f64 = 0.005;
 
 /// Facts for the shared `place_monitors`: native size (rotated for quarter
@@ -273,35 +520,36 @@ fn place(raw: Vec<RawMonitor>) -> Result<Vec<WaylandMonitor>, DesktopError> {
                 } else {
                     (m.width, m.height)
                 };
-                let logical = |v: u32| {
-                    let units = f64::from(v) / (m.scale + slack);
-                    // The retry rounds down, to err on the side of larger scales.
-                    (if slack > 0.0 {
-                        units.floor()
-                    } else {
-                        units.round()
-                    } as u32)
-                        .max(1)
+                // Logical size comes from the scale Hyprland committed to, not
+                // from dividing pixels by the two-decimal printout. 2560 at
+                // 4/3 prints as 1.33 and would otherwise look 1925 wide.
+                let (width, height, scale) = match logical_size(native, m.scale) {
+                    Some(exact) => exact,
+                    None => {
+                        let (width, height) = estimated_logical(native, m.scale, slack);
+                        let scale = f64::from(native.0) / f64::from(width);
+                        (width, height, scale)
+                    }
                 };
                 MonitorFact {
                     logical: Rect {
                         x: m.x,
                         y: m.y,
-                        width: logical(native.0),
-                        height: logical(native.1),
+                        width,
+                        height,
                     },
                     name: m.name.clone(),
                     native,
-                    scale: m.scale,
+                    scale,
                 }
             })
             .collect()
     };
     let mut monitors = place_monitors(facts(0.0))?;
     if overlapping(&monitors).is_some() {
-        // Placement scales layout positions by native/logical, and a rounded
-        // scale makes the logical size look larger than it is. Assume the
-        // largest scale that would still print the same.
+        // A scale that is not a clean divisor still has to be placed. Widen
+        // it just enough that the rounded printout cannot overlap a neighbour.
+        // Monitors with an exact logical size ignore the slack.
         monitors = place_monitors(facts(SCALE_ROUNDING))?;
     }
     if let Some((a, b)) = overlapping(&monitors) {
@@ -310,6 +558,57 @@ fn place(raw: Vec<RawMonitor>) -> Result<Vec<WaylandMonitor>, DesktopError> {
         )));
     }
     Ok(monitors)
+}
+
+/// Hyprland snaps a scale to a multiple of 1/120 that divides the (transformed)
+/// pixel size into whole logical pixels, then prints it with two decimals.
+/// `Some` is that logical size and the scale itself. `None` means the printed
+/// value is not such a divisor, so the caller has to estimate.
+fn logical_size(native: (u32, u32), printed: f64) -> Option<(u32, u32, f64)> {
+    if !printed.is_finite() || printed <= 0.0 {
+        return None;
+    }
+    let center = (printed * 120.0).round() as i32;
+    let mut best: Option<(f64, u32, u32)> = None;
+    for n in (center - 2)..=(center + 2) {
+        if n <= 0 {
+            continue;
+        }
+        let scale = f64::from(n) / 120.0;
+        if (scale * 100.0).round() != (printed * 100.0).round() {
+            continue;
+        }
+        let w = f64::from(native.0) / scale;
+        let h = f64::from(native.1) / scale;
+        if (w - w.round()).abs() > 1e-3 || (h - h.round()).abs() > 1e-3 {
+            continue;
+        }
+        let logical = (w.round() as u32, h.round() as u32);
+        if logical.0 == 0 || logical.1 == 0 {
+            continue;
+        }
+        let closer = best
+            .map(|(prev, _, _)| (scale - printed).abs() < (prev - printed).abs())
+            .unwrap_or(true);
+        if closer {
+            best = Some((scale, logical.0, logical.1));
+        }
+    }
+    best.map(|(scale, w, h)| (w, h, scale))
+}
+
+fn estimated_logical(native: (u32, u32), printed: f64, slack: f64) -> (u32, u32) {
+    let axis = |v: u32| {
+        let units = f64::from(v) / (printed + slack);
+        // The retry rounds down, to err on the side of a larger scale.
+        (if slack > 0.0 {
+            units.floor()
+        } else {
+            units.round()
+        } as u32)
+            .max(1)
+    };
+    (axis(native.0), axis(native.1))
 }
 
 fn overlapping(monitors: &[WaylandMonitor]) -> Option<(&str, &str)> {
@@ -354,20 +653,24 @@ fn window_bounds(window: &RawWindow, monitors: &[WaylandMonitor]) -> Option<Rect
             && cx < f64::from(l.x) + f64::from(l.width)
             && cy < f64::from(l.y) + f64::from(l.height)
     })?;
-    let (l, b, scale) = (
-        monitor.logical,
-        monitor.info.bounds,
-        monitor.info.scale_factor,
-    );
-    let to_px = |logical: f64, origin: f64, offset: i32| {
+    let (l, b) = (monitor.logical, monitor.info.bounds);
+    // Effective scale is native/logical on each axis. The printed scale is
+    // only two decimals, so 2560/1.33 is 1925 and a window at x=1922 is
+    // attributed to this monitor instead of the neighbour that starts at 1920.
+    let scale_x = f64::from(b.width) / f64::from(l.width.max(1));
+    let scale_y = f64::from(b.height) / f64::from(l.height.max(1));
+    let to_px = |logical: f64, origin: f64, offset: i32, scale: f64| {
         offset + ((logical - origin) * scale).round() as i32
     };
-    let (left, top) = (to_px(x, f64::from(l.x), b.x), to_px(y, f64::from(l.y), b.y));
+    let (left, top) = (
+        to_px(x, f64::from(l.x), b.x, scale_x),
+        to_px(y, f64::from(l.y), b.y, scale_y),
+    );
     Some(Rect {
         x: left,
         y: top,
-        width: (to_px(x + w, f64::from(l.x), b.x) - left).max(1) as u32,
-        height: (to_px(y + h, f64::from(l.y), b.y) - top).max(1) as u32,
+        width: (to_px(x + w, f64::from(l.x), b.x, scale_x) - left).max(1) as u32,
+        height: (to_px(y + h, f64::from(l.y), b.y, scale_y) - top).max(1) as u32,
     })
 }
 
@@ -398,7 +701,8 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use std::{
-        os::unix::net::UnixListener,
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -589,6 +893,36 @@ mod tests {
         assert_eq!(grim_args(&placed(&three())[0]), ["-o", "DP-4"]);
     }
 
+    #[test]
+    fn two_decimal_scales_follow_the_logical_size() {
+        // 2/3 prints as 0.67. The layout is 2880x1620, and grim has to be
+        // asked for that ratio. `-s 0.67` captures about 1930x1085.
+        let low = placed(&[monitor("DP-1", (0, 0), (1920, 1080), 0.67)]);
+        assert_eq!(low[0].logical, rect(0, 0, 2880, 1620));
+        assert_eq!(low[0].info.bounds, rect(0, 0, 1920, 1080));
+        let args = grim_args(&low[0]);
+        assert_eq!(&args[..3], ["-o", "DP-1", "-s"]);
+        assert_ne!(args[3], "0.67");
+        let scale: f64 = args[3].parse().unwrap();
+        let grim_px = |logical: u32| (f64::from(logical) * scale).trunc() as u32;
+        assert_eq!(grim_px(2880), 1920);
+        assert_eq!(grim_px(1620), 1080);
+
+        // 4/3 prints as 1.33. Logical width is 1920, not 2560/1.33 = 1925.
+        // A window at x=1922 belongs to the scale-2 neighbour (pixel x=3844),
+        // not to this monitor (which would map it to about x=2556).
+        let monitors = placed(&[
+            monitor("DP-1", (0, 0), (2560, 1440), 1.33),
+            monitor("DP-2", (1920, 0), (1920, 1080), 2.0),
+        ]);
+        assert_eq!(monitors[0].logical, rect(0, 0, 1920, 1080));
+        assert_disjoint(&monitors);
+        assert_eq!(
+            bounds_at(&monitors, [1922, 10], [1, 1]),
+            Some(rect(3844, 20, 2, 2))
+        );
+    }
+
     fn window_at(at: [i32; 2], size: [i32; 2]) -> String {
         json!({"address": "0xabc", "mapped": true, "hidden": false, "at": at, "size": size,
             "class": "zen", "title": "Notes"})
@@ -736,6 +1070,81 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_accept_queue_cannot_outlive_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(".socket.sock");
+        let listener = listen_with_backlog(&socket, 1);
+        let held = fill_accept_queue(&socket);
+        let queued = held.len();
+        assert!(queued > 0, "accept queue never filled");
+        let started = std::time::Instant::now();
+        let err = request_within(&socket, "j/monitors", Duration::from_millis(200)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, DesktopError::Unavailable(_)), "{err}");
+        assert!(
+            elapsed > Duration::from_millis(100) && elapsed < Duration::from_millis(800),
+            "connect blocked past the deadline: {elapsed:?}"
+        );
+        // Closing a client does not dequeue it; accept does. After the
+        // deadline the queue holds only those fillers. A connect that was
+        // still blocked would complete as they are taken and add one more.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        listener.set_nonblocking(true).unwrap();
+        let mut accepted = 0;
+        loop {
+            match listener.accept() {
+                Ok(_) => accepted += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            accepted, queued,
+            "timed-out connect was still sitting in the accept queue"
+        );
+    }
+
+    #[test]
+    fn one_deadline_covers_the_connect_and_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(".socket.sock");
+        let listener = listen_with_backlog(&socket, 1);
+        let held = fill_accept_queue(&socket);
+        let queued = held.len();
+        assert!(queued > 0, "accept queue never filled");
+        let server = std::thread::spawn(move || {
+            // The queue stays full until these fillers are accepted. Free it
+            // after part of the budget is gone, then answer only after the
+            // rest of a fresh read timeout would still allow it.
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+            for _ in 0..queued {
+                let _ = accept_within(&listener, Duration::from_millis(200));
+            }
+            let Some(mut stream) = accept_within(&listener, Duration::from_millis(400)) else {
+                return;
+            };
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = stream.write_all(b"[]");
+        });
+        let started = std::time::Instant::now();
+        let result = request_within(&socket, "j/monitors", Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        let _ = server.join();
+        assert!(
+            result.is_err(),
+            "exchange outran one deadline: {result:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed > Duration::from_millis(150) && elapsed < Duration::from_millis(450),
+            "deadline was not shared: {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn a_reply_is_read_only_up_to_a_limit() {
         let dir = tempfile::tempdir().unwrap();
         let socket = serve(dir.path(), |_| Some("x".repeat(MAX_REPLY as usize + 4096)));
@@ -748,15 +1157,49 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let signature = std::ffi::OsString::from("abc_123");
         let runtime_dir = || Some(runtime.path().as_os_str().to_owned());
-        assert!(Hyprland::from_vars(runtime_dir(), None).is_none());
-        assert!(Hyprland::from_vars(None, Some(signature.clone())).is_none());
+        let display = || Some(std::ffi::OsString::from("wayland-1"));
+        assert!(Hyprland::from_vars(runtime_dir(), None, display()).is_none());
+        assert!(Hyprland::from_vars(None, Some(signature.clone()), display()).is_none());
+        assert!(Hyprland::from_vars(runtime_dir(), Some(signature.clone()), None).is_none());
         // Variables set but the socket is gone, e.g. a stale environment.
-        assert!(Hyprland::from_vars(runtime_dir(), Some(signature.clone())).is_none());
+        assert!(Hyprland::from_vars(runtime_dir(), Some(signature.clone()), display()).is_none());
 
         let dir = runtime.path().join("hypr").join(&signature);
         std::fs::create_dir_all(&dir).unwrap();
         UnixListener::bind(dir.join(".socket.sock")).unwrap();
-        assert!(Hyprland::from_vars(runtime_dir(), Some(signature)).is_some());
+        // The socket alone is not enough: the lock has to name this display.
+        assert!(Hyprland::from_vars(runtime_dir(), Some(signature.clone()), display()).is_none());
+        std::fs::write(dir.join("hyprland.lock"), b"1\nwayland-1\n").unwrap();
+        assert!(Hyprland::from_vars(runtime_dir(), Some(signature), display()).is_some());
+    }
+
+    #[test]
+    fn a_nested_display_does_not_inherit_the_parent_hyprland_socket() {
+        let runtime = tempfile::tempdir().unwrap();
+        let his = std::ffi::OsString::from("abc_123");
+        let dir = runtime.path().join("hypr").join(&his);
+        std::fs::create_dir_all(&dir).unwrap();
+        UnixListener::bind(dir.join(".socket.sock")).unwrap();
+        // Parent Hyprland is wayland-1. Nested Sway is wayland-2 and only has WL-1.
+        std::fs::write(dir.join("hyprland.lock"), b"42\nwayland-1\n").unwrap();
+        let runtime_dir = || Some(runtime.path().as_os_str().to_owned());
+        let signature = || Some(his.clone());
+        assert!(
+            Hyprland::from_vars(runtime_dir(), signature(), Some("wayland-1".into())).is_some()
+        );
+        assert!(
+            Hyprland::from_vars(
+                runtime_dir(),
+                signature(),
+                Some("/run/user/1000/wayland-1".into())
+            )
+            .is_some()
+        );
+        assert!(
+            Hyprland::from_vars(runtime_dir(), signature(), Some("wayland-2".into())).is_none(),
+            "nested WAYLAND_DISPLAY must not enable Hyprland typed capture"
+        );
+        assert!(Hyprland::from_vars(runtime_dir(), signature(), Some("WL-1".into())).is_none());
     }
 
     // The driver, against a socket that counts what it is asked.
@@ -897,5 +1340,96 @@ mod tests {
         assert_eq!(monitors[0].id, "wayland");
         assert!(!d.hyprland.as_ref().unwrap().typed.load(Ordering::Relaxed));
         assert_eq!(d.active_window().unwrap(), None);
+    }
+
+    #[test]
+    fn a_cloned_driver_cannot_flip_another_observations_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = serve(dir.path(), |command| match command {
+            "j/monitors" => Some(small_pair()),
+            _ => Some(FOCUS.into()),
+        });
+        let first = desktop(socket);
+        assert_eq!(first.monitors().unwrap().len(), 2);
+        let second = first.clone();
+        // The second observation degraded. That must not push the first onto
+        // whole-desktop grim.
+        second
+            .hyprland
+            .as_ref()
+            .unwrap()
+            .typed
+            .store(false, Ordering::Relaxed);
+        *second.monitors.lock().unwrap() = vec![single_monitor(&[])];
+        let image = first.capture(rect(0, 0, 10, 10)).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [b'A', 0, 0, 255]);
+        assert!(
+            first
+                .hyprland
+                .as_ref()
+                .unwrap()
+                .typed
+                .load(Ordering::Relaxed)
+        );
+        assert!(
+            !second
+                .hyprland
+                .as_ref()
+                .unwrap()
+                .typed
+                .load(Ordering::Relaxed)
+        );
+    }
+
+    fn listen_with_backlog(path: &std::path::Path, backlog: i32) -> UnixListener {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `socket` just returned this descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (addr, len) = unix_addr(path).unwrap();
+        let rc = unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let rc = unsafe { libc::listen(fd.as_raw_fd(), backlog) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        UnixListener::from(fd)
+    }
+
+    fn accept_within(listener: &UnixListener, timeout: Duration) -> Option<UnixStream> {
+        use std::os::fd::AsRawFd;
+
+        let mut pollfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: `pollfd` is one open listener for the duration of the call.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        if ready <= 0 {
+            return None;
+        }
+        listener.accept().ok().map(|(stream, _)| stream)
+    }
+
+    /// Connected clients sitting in the accept queue, enough that another
+    /// connect has to wait.
+    fn fill_accept_queue(path: &std::path::Path) -> Vec<UnixStream> {
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            match connect_until(path, std::time::Instant::now() + Duration::from_millis(40)) {
+                Ok(stream) => held.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return held,
+                Err(e) => panic!("probe connect: {e}"),
+            }
+        }
+        panic!("accept queue did not fill");
     }
 }

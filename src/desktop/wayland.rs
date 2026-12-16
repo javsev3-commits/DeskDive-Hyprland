@@ -29,13 +29,26 @@ struct WaylandMonitor {
     logical: Rect,
 }
 
-#[derive(Clone)]
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
     /// Present in a Hyprland session using grim: the compositor's own monitors.
     hyprland: Option<hyprland::Hyprland>,
+}
+
+/// `observe` runs on a clone. The monitor list and Hyprland capture mode are
+/// copied, so one observation cannot switch another from per-output grim to a
+/// whole-desktop capture. Session state in `core` stays shared.
+impl Clone for WaylandDesktop {
+    fn clone(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            monitors: Arc::new(Mutex::new(self.monitors.lock().unwrap().clone())),
+            capture: Arc::clone(&self.capture),
+            hyprland: self.hyprland.clone(),
+        }
+    }
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -1290,19 +1303,25 @@ impl WaylandDesktop {
         match answer {
             Ok(monitors) => {
                 *snapshot = monitors;
-                if !hyprland.typed.swap(true, Relaxed) {
+                hyprland.typed.store(true, Relaxed);
+                if hyprland.degraded.swap(false, Relaxed) {
                     tracing::info!("Hyprland is answering again");
                 }
             }
-            Err(e) if hyprland.typed.swap(false, Relaxed) => {
-                tracing::warn!("{e}. Treating the desktop as one monitor.");
-                *snapshot = vec![hyprland::single_monitor(&snapshot)];
+            Err(e) => {
+                // `typed` belongs to this clone. A concurrent observation has
+                // its own flag and its own monitor list.
+                if hyprland.typed.swap(false, Relaxed) {
+                    *snapshot = vec![hyprland::single_monitor(&snapshot)];
+                }
+                if !hyprland.degraded.swap(true, Relaxed) {
+                    tracing::warn!("{e}. Treating the desktop as one monitor.");
+                }
             }
-            Err(_) => {}
         }
     }
 
-    /// Hyprland and its monitors, while they are what the snapshot holds.
+    /// Hyprland and its monitors, while they are what this clone's snapshot holds.
     fn hyprland_snapshot(&self) -> Option<(&hyprland::Hyprland, Vec<WaylandMonitor>)> {
         let hyprland = self.hyprland.as_ref()?;
         let snapshot = self.monitors.lock().unwrap();
