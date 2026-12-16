@@ -132,6 +132,10 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
     if matches!(role, "chat/completions" | "messages" | "api/chat") {
         assert_eq!(body["model"], "fixture");
         assert!(body["messages"][0]["content"].to_string().contains("ping"));
+    } else if role == "responses" {
+        assert_eq!(body["model"], "fixture");
+        assert_eq!(body["input"][0]["content"][0]["text"], "ping");
+        assert!(body.get("reasoning").is_none());
     } else {
         assert_eq!(body["session_id"], "test");
         assert_eq!(body["generation_id"], 7);
@@ -141,8 +145,14 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
 }
 
 #[test]
-fn openai_speech_credentials_follow_the_endpoint_host() {
-    for adapter in ["openai-transcribe", "openai-transcription", "openai-stt"] {
+fn openai_credentials_follow_the_endpoint_host() {
+    for adapter in [
+        "openai-compat",
+        "openai-responses",
+        "openai-transcribe",
+        "openai-transcription",
+        "openai-stt",
+    ] {
         let mut profile: ProfileConfig = toml::from_str(&format!("adapter='{adapter}'")).unwrap();
         for endpoint in [None, Some("https://api.openai.com/v1")] {
             profile.endpoint = endpoint.map(str::to_owned);
@@ -536,6 +546,7 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
     for adapter in [
         "deepseek-chat",
         "openai-compat",
+        "openai-responses",
         "cerebras",
         "anthropic",
         "ollama",
@@ -552,6 +563,11 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
             "openai-compat",
             "chat/completions",
             r#"{"choices":[{"message":{"content":"same"}}]}"#,
+        ),
+        (
+            "openai-responses",
+            "responses",
+            "{\"type\":\"response.output_text.delta\",\"delta\":\"same\"}\n{\"type\":\"response.completed\"}",
         ),
         (
             "cerebras",

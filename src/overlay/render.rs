@@ -183,7 +183,9 @@ impl Renderer {
         &mut self,
         scene: &Scene,
         workspace: Rect,
+        dock: Rect,
         command: &str,
+        top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
         let mut canvas = raster(workspace)?;
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
@@ -241,7 +243,7 @@ impl Renderer {
             .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
             outline(&mut canvas, &path);
         }
-        let layout = PillLayout::new(scene, workspace);
+        let layout = PillLayout::with_top_offset(scene, dock, top_offset);
         let pill = self.pill(&scene.pill, &layout, command)?;
         Ok(RenderedScene {
             canvas,

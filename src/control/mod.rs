@@ -11,6 +11,7 @@ use tokio::{
 
 mod canvas;
 mod gate;
+mod instant;
 mod motion;
 mod native;
 mod owner;

@@ -515,7 +515,7 @@ async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
     .await
     .unwrap();
     let mic = io.microphones.lock().unwrap()[0].clone();
-    mic.unbounded_send(vec![9]).unwrap();
+    mic.unbounded_send(vec![2_048; 4_800]).unwrap();
     let (mut socket, _) = handshake(&listener).await;
     assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
     assert!(receive(&mut socket).await["realtimeInput"]["video"].is_object());

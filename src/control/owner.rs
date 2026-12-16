@@ -1,5 +1,7 @@
 //! The only writer of session state. Slow work is polled alongside input and
 //! HUD events. A second operation cannot start until the first one has drained.
+use std::collections::VecDeque;
+
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -12,30 +14,44 @@ use super::{work::Work, *};
 use SessionState::*;
 
 mod dialogue;
-use dialogue::{Destination, Dialogue, Microphone};
+use dialogue::{BrainStep, Destination, Dialogue, Microphone};
 mod review;
 use review::Pending;
+
+const MAX_AUDIO_CHUNKS: usize = 512;
+const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 
 enum TurnWork {
-    Dialogue(Option<Result<BrainEvent, ModelError>>),
+    Dialogue(Result<BrainStep, String>),
     Playback(Result<(), AudioError>),
     Job(Box<Work>, Completion),
     Speech(Option<Result<SpeechEvent, ModelError>>),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn next_work(
     dialogue: &mut Option<Dialogue>,
     playback: &mut Option<BoxFuture<'static, Result<(), AudioError>>>,
     job: &mut Option<Job>,
     speech: &mut Option<Microphone>,
-    audio_sink: Option<mpsc::Sender<BrainInput>>,
     has_pending: bool,
-    busy: bool,
 ) -> TurnWork {
-    let speech_ready = speech.is_some() && !has_pending && (job.is_none() || dialogue.is_some());
+    let has_job = job.is_some();
+    let busy = has_job || playback.is_some() || has_pending;
+    let has_dialogue = dialogue.is_some();
+    let speech_ready = speech.is_some() && !has_pending && (!has_job || has_dialogue);
+    let audio_sink = dialogue
+        .as_ref()
+        .filter(|_| playback.is_some() && speech_ready)
+        .map(|brain| brain.input.clone());
+    let poll_dialogue = async {
+        dialogue
+            .as_mut()
+            .unwrap()
+            .next_event(has_job, has_pending, busy)
+            .await
+    };
     let poll_speech = async {
         if let Some(input) = audio_sink {
             // We are the only producer. Wait for space for this PCM
@@ -49,9 +65,7 @@ async fn next_work(
         tokio::select! {
             biased;
             // Urgent withdrawals and errors must preempt busy work.
-            event = async { dialogue.as_mut().unwrap().next_event(true).await }, if dialogue.is_some() => {
-                TurnWork::Dialogue(event)
-            }
+            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
             result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
                 TurnWork::Playback(result)
             }
@@ -65,9 +79,7 @@ async fn next_work(
             biased;
             // While idle, queued user speech wins over an ordinary Brain completion.
             event = poll_speech, if speech_ready => TurnWork::Speech(event),
-            event = async { dialogue.as_mut().unwrap().next_event(false).await }, if dialogue.is_some() => {
-                TurnWork::Dialogue(event)
-            }
+            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
         }
     }
 }
@@ -103,6 +115,9 @@ pub(super) struct Owner {
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
     active_command: Option<String>,
+    review_observation: Option<u64>,
+    instant_turn: bool,
+    audio_queue: VecDeque<Vec<i16>>,
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
@@ -142,6 +157,9 @@ impl Owner {
             repeats: gate::RepeatGuard::default(),
             pending: None,
             active_command: None,
+            review_observation: None,
+            instant_turn: false,
+            audio_queue: VecDeque::new(),
             dialogue: None,
             speech: None,
             playback: None,
@@ -159,6 +177,7 @@ impl Owner {
         let mut hud = hud.fuse();
         let mut state = self.status.state;
         loop {
+            let draining_audio = self.finish_if_idle().await;
             if state != self.status.state {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
@@ -168,13 +187,8 @@ impl Owner {
                 .as_ref()
                 .map(|review| review.prompt.deadline)
                 .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
-            let audio_sink = self
-                .dialogue
-                .as_ref()
-                .filter(|_| self.speech.is_some())
-                .map(|brain| brain.input.clone());
+            let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
-            let busy = self.job.is_some() || self.playback.is_some() || has_pending;
             let can_request = self.job.is_none();
             let has_work = self.dialogue.is_some()
                 || self.job.is_some()
@@ -206,21 +220,25 @@ impl Owner {
                     &mut self.playback,
                     &mut self.job,
                     &mut self.speech,
-                    audio_sink,
                     has_pending,
-                    busy,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
                     TurnWork::Playback(result) => {
                         self.playback = None;
                         if let Err(error) = result {
                             self.pause_with_error(error).await;
+                        } else {
+                            self.start_playback();
                         }
                     }
                     TurnWork::Job(work, completion) => {
                         let work = *work;
                         self.job = None;
                         self.active_command = None;
+                        self.review_observation = match completion {
+                            Completion::Rechecked(..) => self.status.observation_id,
+                            _ => None,
+                        };
                         self.last = work.last;
                         self.capture_request = work.capture_request;
                         self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
@@ -233,6 +251,11 @@ impl Owner {
                     }
                     TurnWork::Speech(speech) => self.speech_event(speech).await,
                 },
+                permit = async { backlogged.as_ref().unwrap().reserve().await }, if backlogged.is_some() => {
+                    // Release the reservation before the sole producer drains feedback first.
+                    drop(permit);
+                    self.dialogue.as_mut().unwrap().flush_input();
+                }
                 request = requests.recv(), if can_request => match request {
                     Some(Request::Submit(queued_at, envelope, update, reply)) => {
                         let reply = Destination { queued: queued_at.elapsed(), ..reply.into() };
@@ -250,7 +273,8 @@ impl Owner {
                         }));
                     }
                     None => break,
-                }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
             }
         }
         let _ = self.interrupt(Terminated).await;
@@ -378,6 +402,9 @@ impl Owner {
     fn retire_generation(&mut self) {
         self.repeats.reset();
         self.active_command = None;
+        self.review_observation = None;
+        self.instant_turn = false;
+        self.audio_queue.clear();
         self.takeover_until = None;
         self.token.cancel();
         self.dialogue = None;
@@ -503,6 +530,17 @@ impl Owner {
     async fn complete(&mut self, completion: Completion) {
         match completion {
             Completion::Prompt(reply, result) => {
+                if let Ok(BrainInput::Text(text)) = &result {
+                    let caps = self.desktop.capabilities();
+                    let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());
+                    if caps.capture
+                        && caps.input_injection
+                        && let Some(update) = instant::parse_browser(text, active)
+                    {
+                        self.submit_instant(update, reply).await;
+                        return;
+                    }
+                }
                 if let Err(error) = &result {
                     self.pause_with_error(error).await;
                 }
@@ -611,13 +649,30 @@ impl Owner {
         {
             return Some(Ok(self.nack("Stale scene revision")));
         }
-        if envelope.observation_id.is_some() && envelope.observation_id != status.observation_id {
+        // Confirmation captures a fresh frame. The tool can still be cancelled
+        // against its original frame, but no other action gets this exception.
+        let cancels_reviewed = matches!(update, Update::Cancelled(_))
+            && self.active_command.as_ref() == Some(&envelope.command_id)
+            && envelope.observation_id == self.review_observation;
+        if envelope.observation_id.is_some()
+            && envelope.observation_id != status.observation_id
+            && !cancels_reviewed
+        {
             return Some(Ok(self.nack("Stale observation")));
         }
         if blocked(status.state) && !matches!(update, Update::Ready(Action::Stop)) {
             return Some(Err(ControlError::Blocked(status.state)));
         }
         None
+    }
+
+    fn input_error(&self, update: &Update) -> Option<ControlError> {
+        (!self.desktop.capabilities().input_injection && gate::acts_on_desktop(update)).then(|| {
+            DesktopError::Unavailable(
+                "Input control is not available on this desktop. It can be observed only".into(),
+            )
+            .into()
+        })
     }
 
     async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
@@ -637,15 +692,8 @@ impl Owner {
         // A capture-only desktop can be watched but not driven. This runs before
         // anything is proposed for review or handed to a motor or the launcher,
         // so no route to the desktop is left open, semantic actions included.
-        if !self.desktop.capabilities().input_injection && gate::acts_on_desktop(&update) {
-            self.respond(
-                reply,
-                Err(DesktopError::Unavailable(
-                    "Input control is not available on this desktop. It can be observed only"
-                        .into(),
-                )
-                .into()),
-            );
+        if let Some(error) = self.input_error(&update) {
+            self.respond(reply, Err(error));
             return;
         }
         self.status.next_seq += 1;
@@ -699,7 +747,8 @@ impl Owner {
             return;
         }
         let mut work = self.work();
-        let scene = entering.then(|| self.scene());
+        let instant = self.instant_turn;
+        let scene = (entering || instant).then(|| self.scene());
         let ack = self.ack();
         self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
@@ -709,6 +758,12 @@ impl Owner {
                 }
                 if matches!(update, Update::Begin(_) | Update::Delta(_)) {
                     return Ok(ack);
+                }
+                if instant {
+                    let result = instant::execute(&mut work, update).await?;
+                    // The foreground and scroll position may have changed.
+                    work.last = None;
+                    return Ok(result);
                 }
                 let feedback = reply.command_id.is_some()
                     && !matches!(update, Update::Ready(Action::Inspect { .. }));

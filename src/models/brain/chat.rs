@@ -25,6 +25,20 @@ enum Protocol {
 }
 
 impl Protocol {
+    fn image_limit(&self) -> u32 {
+        match self {
+            Self::DeepSeek(_) => 512,
+            Self::OpenAI | Self::Anthropic | Self::Ollama => 1024,
+        }
+    }
+
+    fn image_detail(&self) -> &'static str {
+        match self {
+            Self::DeepSeek(_) => "low",
+            _ => "auto",
+        }
+    }
+
     fn attach_image(&self, turn: &mut Vec<Value>, data: String) -> Result<(), ModelError> {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         let part = match self {
@@ -35,8 +49,8 @@ impl Protocol {
             Self::Anthropic => json!({"type":"image","source":{
                 "type":"base64","media_type":"image/jpeg","data":data
             }}),
-            _ => json!({"type":"image_url","image_url":{
-                "url":format!("data:image/jpeg;base64,{data}"),"detail":"low"
+            Self::DeepSeek(_) | Self::OpenAI => json!({"type":"image_url","image_url":{
+                "url":format!("data:image/jpeg;base64,{data}"),"detail":self.image_detail()
             }}),
         };
         // Chat Completions only permits text on tools, while DeepSeek
@@ -50,6 +64,42 @@ impl Protocol {
             last["content"] = json!([{"type":"text","text":text},part]);
         }
         Ok(())
+    }
+
+    fn prune_images(&self, messages: &mut [Value]) {
+        const OMITTED: &str = "[prior screenshot omitted]";
+        for message in messages {
+            match self {
+                Self::DeepSeek(_) | Self::OpenAI => {
+                    if let Some(Value::Array(blocks)) = message.get_mut("content") {
+                        let before = blocks.len();
+                        blocks.retain(|part| part["type"] != "image_url");
+                        if blocks.len() < before && blocks.is_empty() {
+                            message["content"] = json!(OMITTED);
+                        } else if let [part] = blocks.as_mut_slice()
+                            && part["type"] == "text"
+                            && part["text"].is_string()
+                        {
+                            message["content"] = part["text"].take();
+                        }
+                    }
+                }
+                Self::Anthropic => {
+                    if let Some(Value::Array(blocks)) = message.get_mut("content") {
+                        let before = blocks.len();
+                        blocks.retain(|part| part["type"] != "image");
+                        if blocks.len() < before && blocks.is_empty() {
+                            blocks.push(json!({"type":"text","text":OMITTED}));
+                        }
+                    }
+                }
+                Self::Ollama => {
+                    if let Some(object) = message.as_object_mut() {
+                        object.remove("images");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -244,9 +294,21 @@ impl Chat {
         history: &mut Transcript,
         turn: Vec<Value>,
         scene: tools::Scene,
+        has_new_image: bool,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
-        let reply = self.complete(&history.messages, &turn, events).await?;
+        let pruned = has_new_image.then(|| {
+            let mut messages = history.messages.clone();
+            self.protocol.prune_images(&mut messages);
+            messages
+        });
+        let reply = self
+            .complete(
+                pruned.as_deref().unwrap_or(&history.messages),
+                &turn,
+                events,
+            )
+            .await?;
         let mut assistant = match self.protocol {
             Protocol::Anthropic => anthropic::assistant(&reply)?,
             Protocol::Ollama => ollama::assistant(&reply)?,
@@ -266,6 +328,9 @@ impl Chat {
             updates.push(tools::update(&call.name, call.args()?)?);
         }
         history.scene = scene;
+        if let Some(pruned) = pruned {
+            history.messages = pruned;
+        }
         history.messages.extend(turn);
         history.messages.push(assistant);
         history.pending = calls;
@@ -349,15 +414,15 @@ impl Brain for Chat {
                     screen = Some((observation, scene_revision));
                 }
                 let mut scene = history.scene;
+                let has_new_image = screen.is_some();
                 if let Some((o, revision)) = screen.take() {
                     scene.observation_id = Some(o.observation_id);
                     scene.revision = revision;
-                    client
-                        .protocol
-                        .attach_image(&mut turn, media::jpeg(o.frame, 512).await?)?;
+                    let image = media::jpeg(o.frame, client.protocol.image_limit()).await?;
+                    client.protocol.attach_image(&mut turn, image)?;
                 }
                 client
-                    .respond(&ctx, &mut history, turn, scene, &events)
+                    .respond(&ctx, &mut history, turn, scene, has_new_image, &events)
                     .await?;
             }
             Ok(())

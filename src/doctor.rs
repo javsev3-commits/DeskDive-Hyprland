@@ -223,7 +223,7 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     Ok(())
 }
 
-async fn display(report: &mut Report) -> Result<(), super::Error> {
+async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
     let desktop = {
         use deskdive::session::{self, Outcome, Session};
@@ -351,7 +351,7 @@ async fn display(report: &mut Report) -> Result<(), super::Error> {
             "",
         );
     }
-    let overlay = overlay::platform_overlay()?;
+    let overlay = overlay::platform_overlay_with_top_offset(hud_top_offset)?;
     overlay
         .present(Scene {
             revision: 0,
@@ -448,6 +448,7 @@ async fn models(report: &mut Report, config: &RoutingConfig) {
 pub async fn run(
     config: Result<RoutingConfig, super::Error>,
     json: bool,
+    hud_top_offset: u32,
 ) -> Result<(), super::Error> {
     let mut report = Report::default();
     let config = match config {
@@ -462,7 +463,7 @@ pub async fn run(
             return Err(format!("{error}\n  Fix: {fix}").into());
         }
     };
-    if let Err(e) = display(&mut report).await {
+    if let Err(e) = display(&mut report, hud_top_offset).await {
         report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
     }
     #[cfg(target_os = "linux")]

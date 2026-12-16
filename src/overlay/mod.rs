@@ -17,7 +17,7 @@ mod win32;
 mod x11;
 
 pub use fake::{FakeOverlay, NoopOverlay};
-pub use layout::PillLayout;
+pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 #[cfg(target_os = "macos")]
 pub use macos::run_with_appkit;
 pub use native::NativeOverlay;
@@ -29,6 +29,12 @@ pub use render::RenderedScene;
 /// the desktop backend, so the two can never disagree about which display
 /// server they are on.
 pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    platform_overlay_with_top_offset(DEFAULT_TOP_OFFSET)
+}
+
+pub fn platform_overlay_with_top_offset(
+    top_offset: u32,
+) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     #[cfg(target_os = "linux")]
     if lacks_native_overlay(&crate::session::resolve()) {
         // A capture-only session still works, for example over MCP, so run
@@ -36,7 +42,9 @@ pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
         tracing::warn!("No on-screen overlay on native Wayland yet. Continuing without one.");
         return Ok(std::sync::Arc::new(NoopOverlay));
     }
-    Ok(std::sync::Arc::new(NativeOverlay::new()?))
+    Ok(std::sync::Arc::new(NativeOverlay::with_top_offset(
+        top_offset,
+    )?))
 }
 
 /// True when DeskDive will drive native Wayland, which has no HUD yet. A Wayland

@@ -77,7 +77,9 @@ impl FakeOverlay {
             return Ok(None);
         };
         drop(state);
-        Renderer::new().render(&scene, scene.bounds, "").map(Some)
+        Renderer::new()
+            .render(&scene, scene.bounds, scene.bounds, "", DEFAULT_TOP_OFFSET)
+            .map(Some)
     }
 }
 

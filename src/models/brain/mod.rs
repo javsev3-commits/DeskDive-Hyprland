@@ -7,6 +7,7 @@ pub(super) mod gemini_live;
 pub(super) mod media;
 mod ollama;
 mod openai_compat;
+mod responses;
 pub(super) mod tools;
 pub(super) mod transport;
 
@@ -32,6 +33,9 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn B
     }
     if profile.adapter == "gemini-live" {
         return Ok(Arc::new(gemini_live::Live::new(profile, api_key)?));
+    }
+    if profile.adapter == "openai-responses" {
+        return Ok(Arc::new(responses::Responses::new(profile, api_key)?));
     }
     Ok(Arc::new(chat::Chat::new(profile, api_key)?))
 }

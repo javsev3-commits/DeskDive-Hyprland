@@ -17,6 +17,17 @@ pub(super) trait Surfaces {
         Ok(false)
     }
     fn workspace(&self) -> ResultOf<Rect>;
+    /// The physical display hosting the Pill. Defaults to the whole
+    /// workspace; platforms with several displays report the primary one
+    /// so docking never lands in dead space between displays.
+    fn pill_dock(&self) -> ResultOf<Rect> {
+        self.workspace()
+    }
+    /// Extra backing pixels reserved below display cutouts or the menu bar
+    /// above `pill_dock()`.
+    fn pill_top_inset(&self) -> ResultOf<u32> {
+        Ok(0)
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -88,16 +99,23 @@ fn closed() -> OverlayError {
 
 impl NativeOverlay {
     pub fn new() -> ResultOf<Self> {
+        Self::with_top_offset(DEFAULT_TOP_OFFSET)
+    }
+
+    pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
         #[cfg(target_os = "linux")]
         let create = x11::Windows::new;
         #[cfg(target_os = "windows")]
         let create = win32::Windows::new;
         #[cfg(target_os = "macos")]
         let create = macos::Panels::new;
-        Self::start(create)
+        Self::start(create, top_offset)
     }
 
-    fn start<S: Surfaces + 'static>(create: fn() -> ResultOf<S>) -> ResultOf<Self> {
+    fn start<S: Surfaces + 'static>(
+        create: fn() -> ResultOf<S>,
+        top_offset: u32,
+    ) -> ResultOf<Self> {
         let (ready, started) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel::<Request>();
         let events = Events::default();
@@ -112,7 +130,7 @@ impl NativeOverlay {
                         return;
                     }
                 };
-                let mut hud = Hud::new(windows, sink.clone());
+                let mut hud = Hud::with_top_offset(windows, sink.clone(), top_offset);
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
@@ -191,10 +209,16 @@ struct Hud<S> {
     command: String,
     countdown: Option<String>,
     answered: Option<u64>,
+    top_offset: u32,
 }
 
 impl<S: Surfaces> Hud<S> {
+    #[cfg(test)]
     fn new(windows: S, events: Events) -> Self {
+        Self::with_top_offset(windows, events, DEFAULT_TOP_OFFSET)
+    }
+
+    fn with_top_offset(windows: S, events: Events, top_offset: u32) -> Self {
         Self {
             windows,
             events,
@@ -212,6 +236,7 @@ impl<S: Surfaces> Hud<S> {
             command: String::new(),
             countdown: None,
             answered: None,
+            top_offset,
         }
     }
 
@@ -247,6 +272,10 @@ impl<S: Surfaces> Hud<S> {
 
     fn present(&mut self, scene: Scene) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
+        let dock = self.windows.pill_dock()?;
+        let top_offset = self
+            .top_offset
+            .saturating_add(self.windows.pill_top_inset()?);
         let editing = scene.pill == PillState::Editing;
         if !editing {
             self.command.clear();
@@ -257,12 +286,14 @@ impl<S: Surfaces> Hud<S> {
                 .as_ref()
                 .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
         {
-            let layout = PillLayout::new(&scene, workspace);
+            let layout = PillLayout::with_top_offset(&scene, dock, top_offset);
             let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
             self.windows.draw(None, &pill, workspace, layout.bounds)?;
             layout
         } else {
-            let frame = self.renderer.render(&scene, workspace, &self.command)?;
+            let frame = self
+                .renderer
+                .render(&scene, workspace, dock, &self.command, top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,

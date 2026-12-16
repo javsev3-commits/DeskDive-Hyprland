@@ -153,7 +153,11 @@ impl ProfileConfig {
             "aggregate" => "DESKDIVE_ROUTER_KEY",
             // Compatible local servers commonly run without authentication.
             // Never send the default OpenAI key to a custom compatible host.
-            "openai-compat" | "openai-transcription" | "openai-transcribe" | "openai-stt"
+            "openai-compat"
+            | "openai-responses"
+            | "openai-transcription"
+            | "openai-transcribe"
+            | "openai-stt"
                 if self.endpoint.as_deref().is_none_or(|url| {
                     Url::parse(url).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
                 }) =>
@@ -170,9 +174,11 @@ impl ProfileConfig {
             .or(match self.adapter.as_str() {
                 "deepseek-chat" => Some("https://api.deepseek.com"),
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
-                "openai-compat" | "openai-transcription" | "openai-transcribe" | "openai-stt" => {
-                    Some("https://api.openai.com/v1")
-                }
+                "openai-compat"
+                | "openai-responses"
+                | "openai-transcription"
+                | "openai-transcribe"
+                | "openai-stt" => Some("https://api.openai.com/v1"),
                 "anthropic" => Some("https://api.anthropic.com/v1"),
                 "cerebras" => Some("https://api.cerebras.ai/v1"),
                 "ollama" => Some("http://127.0.0.1:11434"),

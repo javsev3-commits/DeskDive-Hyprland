@@ -233,6 +233,10 @@ impl Surfaces for Windows {
         gdi::workspace().map_err(backend)
     }
 
+    fn pill_dock(&self) -> Result<Rect, OverlayError> {
+        gdi::primary().map_err(backend)
+    }
+
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,

@@ -8,6 +8,7 @@ use deskdive::{
         Brain, BrainEvent, BrainInput, Ctx, ModelError, ProfileConfig, SpeechEvent, Target, brain,
         speech,
     },
+    overlay::OverlayShape,
 };
 use futures::{SinkExt, StreamExt, TryStreamExt, channel::mpsc::unbounded, stream};
 use serde_json::{Value, json};
@@ -195,6 +196,12 @@ fn tool_result(id: &str) -> BrainInput {
         command_id: id.into(),
         result: ResultMsg::Failed("try again".into()),
     }
+}
+
+fn chat_tool(id: &str, name: &str, arguments: &str) -> Value {
+    json!({"tool_calls":[{
+        "index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}
+    }]})
 }
 
 #[tokio::test]
@@ -401,6 +408,72 @@ async fn openai_and_cerebras_stream_before_the_response_finishes() {
 }
 
 #[tokio::test]
+async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        let body = first.json();
+        let image = &body["messages"][0]["content"][1]["image_url"];
+        assert_eq!(image["detail"], "auto");
+        let jpeg = image["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        let decoded = image::load_from_memory(&STANDARD.decode(jpeg).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1024, 512));
+        first
+            .chat(&[chat_tool("inspect", "inspect", "{}")], "tool_calls")
+            .await;
+
+        let post_tool = Request::read(&listener).await;
+        let body = post_tool.json();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0], json!({"role":"user","content":"look"}));
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "inspect");
+        assert_eq!(messages[2]["tool_call_id"], "inspect");
+        assert_eq!(messages[3]["role"], "user");
+        let blocks = messages[3]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image_url");
+        post_tool.chat(&[json!({"content":"seen"})], "stop").await;
+
+        let fresh = Request::read(&listener).await;
+        let body = fresh.json();
+        let fresh_messages = body["messages"].as_array().unwrap();
+        assert_eq!(fresh_messages[..3], messages[..3]);
+        assert_eq!(
+            fresh_messages[3],
+            json!({"role":"user","content":"[prior screenshot omitted]"})
+        );
+        assert_eq!(fresh_messages[5]["content"][1]["type"], "image_url");
+        fresh.chat(&[json!({"content":"updated"})], "stop").await;
+
+        let follow = Request::read(&listener).await;
+        let body = follow.json();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(&messages[..fresh_messages.len()], fresh_messages);
+        assert_eq!(messages[7], json!({"role":"user","content":"follow up"}));
+        follow.chat(&[json!({"content":"done"})], "stop").await;
+    });
+    run(
+        &*model,
+        vec![
+            frame(1, 2048, 1024),
+            BrainInput::Text("look".into()),
+            frame(2, 8, 8),
+            tool_result("inspect"),
+            frame(3, 12, 8),
+            BrainInput::Text("look again".into()),
+            BrainInput::Text("follow up".into()),
+        ],
+    )
+    .await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn anthropic_reassembles_json_deltas_and_returns_tool_results_as_user_content() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener, "anthropic"), Some("test")).unwrap();
@@ -445,15 +518,36 @@ data: {"type":"message_stop"}
         );
         assert_eq!(messages[2]["role"], "user");
         assert_eq!(messages[2]["content"][0]["tool_use_id"], "t1");
+        assert_eq!(messages[2]["content"][1]["type"], "image");
+        let done = concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"done\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
         req.respond("text/event-stream", "data: {\"type\":\"message_stop\"}\n\n")
             .await;
+
+        let req = Request::read(&listener).await;
+        let pruned = &req.json()["messages"];
+        assert_eq!(
+            pruned[0]["content"],
+            json!([{"type":"text","text":"start"}])
+        );
+        assert_eq!(pruned[1], messages[1]);
+        assert_eq!(pruned[2]["role"], "user");
+        assert_eq!(pruned[2]["content"], json!([messages[2]["content"][0]]));
+        assert_eq!(pruned[3], json!({"role":"assistant","content":[]}));
+        assert_eq!(pruned[4]["content"][1]["type"], "image");
+        req.respond("text/event-stream", done).await;
     });
     let output = run(
         &*model,
         vec![
             frame(8, 8, 8),
             BrainInput::Text("start".into()),
+            frame(9, 9, 8),
             tool_result("t1"),
+            frame(10, 10, 8),
+            BrainInput::Text("check again".into()),
         ],
     )
     .await;
@@ -462,6 +556,7 @@ data: {"type":"message_stop"}
         matches!(&output[1],BrainEvent::Update{update:Update::Ready(Action::Text(text)),..} if text == "go")
     );
     assert_eq!(output[2], BrainEvent::Finished);
+    assert_eq!(output[4], BrainEvent::Finished);
     server.await.unwrap();
 }
 
@@ -488,11 +583,19 @@ async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_
         );
         assert_eq!(messages[2]["tool_name"], "inspect");
         assert_eq!(messages[2]["role"], "tool");
-        req.respond(
-            "application/x-ndjson",
-            r#"{"message":{"role":"assistant","content":"done"},"done":true}"#,
-        )
-        .await;
+        assert!(messages[2]["images"][0].is_string());
+        let done = r#"{"message":{"role":"assistant","content":"done"},"done":true}"#;
+        req.respond("application/x-ndjson", done).await;
+
+        let req = Request::read(&listener).await;
+        let pruned = &req.json()["messages"];
+        assert_eq!(pruned[0], json!({"role":"user","content":"hi"}));
+        assert_eq!(pruned[1], messages[1]);
+        assert!(pruned[2].get("images").is_none());
+        assert_eq!(pruned[2]["tool_name"], "inspect");
+        assert_eq!(pruned[2]["content"], messages[2]["content"]);
+        assert!(pruned[4]["images"][0].is_string());
+        req.respond("application/x-ndjson", done).await;
     });
     let first = run(&*model, vec![BrainInput::Text("hi".into()), frame(1, 4, 4)]).await;
     assert_eq!(first[0], BrainEvent::TextDelta("Hi".into()));
@@ -500,11 +603,20 @@ async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_
         panic!()
     };
     assert!(!envelope.command_id.is_empty());
-    let second = run(&*model, vec![tool_result(&envelope.command_id)]).await;
+    let second = run(
+        &*model,
+        vec![frame(2, 5, 4), tool_result(&envelope.command_id)],
+    )
+    .await;
     assert_eq!(
         second,
         [BrainEvent::TextDelta("done".into()), BrainEvent::Finished]
     );
+    run(
+        &*model,
+        vec![frame(3, 6, 4), BrainInput::Text("check again".into())],
+    )
+    .await;
     server.await.unwrap();
 }
 
@@ -956,6 +1068,12 @@ async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio()
     let client = tokio::spawn(live.open(context(), rx.boxed()).try_collect::<Vec<_>>());
     let mut ws = live_server(&listener, true).await;
     tokio::time::pause();
+    // Keep auto-advance inhibited while waiting on loopback WebSocket I/O so
+    // paused time advances only on explicit `tokio::time::advance` calls.
+    let (hold_tx, hold_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = hold_rx.recv_timeout(Duration::from_secs(30));
+    });
     let mut frames = Vec::new();
     for index in 0..=60u64 {
         if index > 0 {
@@ -997,6 +1115,8 @@ async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio()
         true
     );
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    drop(hold_tx);
+    hold.await.unwrap();
     tokio::time::resume();
     assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
 }
@@ -1247,6 +1367,134 @@ async fn deepseek_advances_scene_only_with_accepted_screens_and_sees_tool_result
 }
 
 #[tokio::test]
+async fn deepseek_prunes_tool_images_without_losing_reasoning_or_call_ids() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "deepseek-chat");
+    p.thinking = Some(true);
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let mut call = chat_tool("look", "inspect", "{}");
+        call["reasoning_content"] = json!("inspect first");
+        Request::read(&listener)
+            .await
+            .chat(&[call], "tool_calls")
+            .await;
+
+        let result = Request::read(&listener).await;
+        let content = &result.json()["messages"][2]["content"];
+        assert_eq!(content[1]["type"], "image_url");
+        let reply = [json!({"reasoning_content":"checked","content":"ok"})];
+        result.chat(&reply, "stop").await;
+
+        let next = Request::read(&listener).await;
+        let messages = &next.json()["messages"];
+        assert_eq!(messages[1]["reasoning_content"], "inspect first");
+        assert_eq!(
+            messages[2],
+            json!({"role":"tool","tool_call_id":"look","content":content[0]["text"]})
+        );
+        assert_eq!(messages[3]["reasoning_content"], "checked");
+        assert_eq!(messages[4]["content"][1]["type"], "image_url");
+        next.chat(&reply, "stop").await;
+    });
+    run(
+        &*model,
+        vec![
+            frame(0, 8, 8),
+            BrainInput::Text("inspect".into()),
+            frame(1, 8, 8),
+            tool_result("look"),
+            frame(2, 9, 8),
+            BrainInput::Text("again".into()),
+        ],
+    )
+    .await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "deepseek-chat");
+    p.thinking = Some(true);
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        assert_eq!(
+            first.json()["messages"][0]["content"][1]["type"],
+            "image_url"
+        );
+        let reply = [json!({"reasoning_content":"  plan\n","content":"ok"})];
+        let assistant = json!({"role":"assistant","reasoning_content":"  plan\n","content":"ok"});
+        first.chat(&reply, "stop").await;
+
+        let second = Request::read(&listener).await;
+        let body = second.json();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0], json!({"role":"user","content":"first"}));
+        assert_eq!(messages[1], assistant);
+        assert_eq!(messages[2]["content"][1]["type"], "image_url");
+        let mut committed = messages.clone();
+        committed.push(assistant.clone());
+        second.chat(&reply, "stop").await;
+
+        for http_error in [true, false] {
+            let mut rejected = Request::read(&listener).await;
+            let body = rejected.json();
+            let messages = body["messages"].as_array().unwrap();
+            let mut pruned = committed.clone();
+            pruned[2]["content"] = json!("second");
+            assert_eq!(messages[..committed.len()], pruned);
+            assert_eq!(messages[committed.len()]["content"][1]["type"], "image_url");
+            if http_error {
+                rejected
+                    .stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                let mut invalid = chat_tool("bad", "annotate", r#"{"shapes":[]}"#);
+                invalid["reasoning_content"] = json!("discarded");
+                rejected.chat(&[invalid], "tool_calls").await;
+            }
+
+            let retry = Request::read(&listener).await;
+            committed.push(json!({"role":"user","content":"retry"}));
+            assert_eq!(retry.json()["messages"], json!(committed));
+            retry.chat(&reply, "stop").await;
+            committed.push(assistant.clone());
+        }
+    });
+    run(
+        &*model,
+        vec![
+            frame(1, 8, 8),
+            BrainInput::Text("first".into()),
+            frame(2, 9, 8),
+            BrainInput::Text("second".into()),
+        ],
+    )
+    .await;
+    for (id, http_error) in [(3, true), (4, false)] {
+        let failure = model
+            .open(
+                context(),
+                stream::iter([frame(id, 10, 8), BrainInput::Text("replace".into())]).boxed(),
+            )
+            .try_next()
+            .await
+            .unwrap_err();
+        match failure {
+            ModelError::Transport(message) if http_error => assert_eq!(message, "HTTP 400"),
+            ModelError::Protocol(_) if !http_error => {}
+            other => panic!("unexpected reply error: {other:?}"),
+        }
+        run(&*model, vec![BrainInput::Text("retry".into())]).await;
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn websocket_provider_close_code_is_reported_without_private_reason() {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
     let listener = bind().await;
@@ -1384,6 +1632,127 @@ async fn desktop_tools_map_annotations_and_semantic_intents_without_executing_th
         }
     ));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn annotate_emits_one_scene_delta_at_the_observation_revision() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let a = NormPoint { x: 0.0, y: 0.5 };
+    let b = NormPoint { x: 1.0, y: 0.75 };
+    let bounds = Rect {
+        x: -20,
+        y: 10,
+        width: 50,
+        height: 30,
+    };
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        let body = req.json();
+        let declaration = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "annotate")
+            .unwrap();
+        let parameters = &declaration["function"]["parameters"];
+        assert_eq!(parameters["required"], json!(["shapes"]));
+        assert_eq!(parameters["properties"]["shapes"]["type"], "array");
+        let shapes = &parameters["properties"]["shapes"];
+        assert_eq!(
+            shapes["items"]["properties"]["circle"]["properties"]["radius_px"],
+            json!({"type":"number"})
+        );
+        let mut arguments = json!({"shapes":[
+            {"circle":{"center":a,"radius_px":0.5}},
+            {"box":{"bounds":bounds}},
+            {"arrow":{"from":a,"to":b}}
+        ]});
+        arguments["shapes"]
+            .as_array_mut()
+            .unwrap()
+            .resize(16, json!({"label":{"at":b,"text":"Here"}}));
+        req.chat(
+            &[chat_tool("draw", "annotate", &arguments.to_string())],
+            "tool_calls",
+        )
+        .await;
+    });
+    let events = run(
+        &*model,
+        vec![frame(42, 8, 8), BrainInput::Text("show me".into())],
+    )
+    .await;
+    let [BrainEvent::Update { envelope, update }] = events.as_slice() else {
+        panic!("expected one annotation update: {events:?}");
+    };
+    assert_eq!(envelope.command_id, "draw");
+    assert_eq!(envelope.observation_id, Some(42));
+    assert_eq!(envelope.scene_revision, 13);
+    let mut changes = vec![
+        OverlayShape::Circle {
+            center: a,
+            radius_px: 0.5,
+        },
+        OverlayShape::Box { bounds },
+        OverlayShape::Arrow { from: a, to: b },
+    ];
+    changes.resize(
+        16,
+        OverlayShape::Label {
+            at: b,
+            text: "Here".into(),
+        },
+    );
+    assert_eq!(
+        *update,
+        Update::SceneDelta {
+            base_revision: envelope.scene_revision,
+            changes,
+        }
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn annotate_rejects_invalid_shape_batches() {
+    let label = json!({"label":{"at":{"x":0.5,"y":0.5},"text":"Here"}});
+    let cases = [
+        ("empty", json!({"shapes":[]}).to_string()),
+        (
+            "oversized",
+            json!({"shapes":vec![label.clone(); 17]}).to_string(),
+        ),
+        (
+            "out of bounds",
+            json!({"shapes":[label,{"arrow":{"from":{"x":0,"y":0},"to":{"x":1.1,"y":1}}}]})
+                .to_string(),
+        ),
+        (
+            "non-finite radius",
+            r#"{"shapes":[{"circle":{"center":{"x":0,"y":0},"radius_px":1e400}}]}"#.into(),
+        ),
+    ];
+    for (case, arguments) in cases {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .chat(&[chat_tool("draw", "annotate", &arguments)], "tool_calls")
+                .await;
+        });
+        let mut events = model.open(
+            context(),
+            stream::iter([BrainInput::Text("show me".into())]).boxed(),
+        );
+        assert!(
+            matches!(events.try_next().await, Err(ModelError::Protocol(_))),
+            "{case}"
+        );
+        assert!(events.next().await.is_none(), "{case}");
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

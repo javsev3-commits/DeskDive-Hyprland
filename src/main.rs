@@ -38,6 +38,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "TOML")]
     config: Option<PathBuf>,
 
+    /// Distance in pixels from the top of the display to the HUD pill.
+    /// Raise it on notched displays so the pill clears the camera housing
+    /// (for example 72 on a 2x MacBook Pro). Clamped inside the display.
+    #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
+    hud_top_offset: u32,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -93,11 +99,14 @@ enum Command {
         json: bool,
     },
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
-    #[command(after_help = examples!("mcp --print-config", "mcp", "mcp --config deskdive.example.toml"))]
+    #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config deskdive.example.toml"))]
     Mcp {
         /// Print an OpenCode stdio server configuration and exit.
         #[arg(long)]
         print_config: bool,
+        /// Hide the HUD while keeping desktop tools available on a connected display.
+        #[arg(long)]
+        headless: bool,
     },
     /// Register this executable's KDE desktop entry for KWin Wayland permissions.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -110,6 +119,21 @@ enum Command {
 }
 
 impl Cli {
+    #[cfg(any(target_os = "macos", test))]
+    fn needs_appkit(&self) -> bool {
+        match self.command {
+            Command::Mcp {
+                print_config,
+                headless,
+            } => !print_config && !headless,
+            Command::Run { headless, .. } => !headless,
+            Command::Doctor { .. } => true,
+            Command::Bench { gui, .. } => gui,
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            Command::Register { .. } => false,
+        }
+    }
+
     fn routes(&self) -> Result<RoutingConfig, Error> {
         let text_only = matches!(
             self.command,
@@ -137,11 +161,12 @@ async fn session(
     models: ModelBundle,
     headless: bool,
     sound: bool,
+    hud_top_offset: u32,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
     } else {
-        overlay::platform_overlay()?
+        overlay::platform_overlay_with_top_offset(hud_top_offset)?
     };
     let audio =
         if sound && (models.capabilities.speech_input || models.capabilities.brain_audio_output) {
@@ -345,7 +370,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
-        return doctor::run(cli.routes(), json).await;
+        return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
@@ -353,6 +378,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     let desktop = linux_desktop(&cli.command)?;
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
+    let hud_top_offset = cli.hud_top_offset;
     match cli.command {
         Command::Run {
             prompt,
@@ -364,14 +390,23 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only).await?;
+            let control = session(desktop, models, headless, !text_only, hud_top_offset).await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
         }
         Command::Bench { output, gui, json } => {
             let control = if gui {
-                Some(session(desktop.clone(), models.clone(), false, false).await?)
+                Some(
+                    session(
+                        desktop.clone(),
+                        models.clone(),
+                        false,
+                        false,
+                        hud_top_offset,
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -389,9 +424,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 println!("Saved benchmark reports to {}", output.display());
             }
         }
-        Command::Mcp { .. } => {
-            let headless = !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false).await?;
+        Command::Mcp { headless, .. } => {
+            let headless = headless || !desktop.capabilities().capture;
+            let control = session(desktop, models, headless, false, hud_top_offset).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
@@ -410,7 +445,11 @@ fn start(cli: Cli) -> Result<(), Error> {
 
 fn dispatch(cli: Cli) -> Result<(), Error> {
     // Printing a config must not start AppKit, initialize a desktop, or read credentials.
-    if matches!(cli.command, Command::Mcp { print_config: true }) {
+    if let Command::Mcp {
+        print_config: true,
+        headless,
+    } = cli.command
+    {
         #[cfg(target_os = "linux")]
         if cli.forget_session {
             // Printing changes nothing, so forgetting would silently not happen.
@@ -424,6 +463,9 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
             std::env::current_exe()?.canonicalize()?,
             PathBuf::from("mcp"),
         ];
+        if headless {
+            command.push(PathBuf::from("--headless"));
+        }
         // The MCP client starts the server later, with its own environment. A
         // session chosen here must travel with the command, or a mixed desktop
         // would quietly fall back to XWayland.
@@ -433,6 +475,12 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         }
         if let Some(file) = cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
+        }
+        if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
+            command.extend([
+                PathBuf::from("--hud-top-offset"),
+                PathBuf::from(cli.hud_top_offset.to_string()),
+            ]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?
@@ -456,10 +504,9 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         )
         .init();
     #[cfg(target_os = "macos")]
-    {
-        deskdive::overlay::run_with_appkit(move || start(cli))?
+    if cli.needs_appkit() {
+        return deskdive::overlay::run_with_appkit(move || start(cli))?;
     }
-    #[cfg(not(target_os = "macos"))]
     start(cli)
 }
 
@@ -473,6 +520,16 @@ fn main() -> ExitCode {
     }
 }
 
+#[test]
+fn appkit_only_starts_for_commands_that_use_the_hud() {
+    let needs_appkit = |args: &[&str]| Cli::try_parse_from(args).unwrap().needs_appkit();
+    assert!(needs_appkit(&["deskdive", "mcp"]));
+    assert!(!needs_appkit(&["deskdive", "mcp", "--headless"]));
+    assert!(!needs_appkit(&["deskdive", "mcp", "--print-config"]));
+    assert!(!needs_appkit(&["deskdive", "run", "--headless"]));
+    assert!(needs_appkit(&["deskdive", "doctor"]));
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use deskdive::session::{Control, How, Outcome, Session};
@@ -483,6 +540,7 @@ mod tests {
     fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {
         let mcp = Command::Mcp {
             print_config: false,
+            headless: false,
         };
         let run = Command::Run {
             prompt: None,

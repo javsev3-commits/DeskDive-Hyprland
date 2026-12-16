@@ -4,6 +4,7 @@ use crate::desktop::macos::{
     HUD, Hud, capture_capabilities,
     objc::{Id, class, msg, sel_registerName},
 };
+use crate::overlay::layout::appkit_geometry;
 use core_graphics::{
     display::{
         CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGPoint,
@@ -16,6 +17,20 @@ use std::{
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+// Objective-C BOOL is C bool on Apple Silicon and signed char on Intel Macs.
+#[cfg(target_arch = "aarch64")]
+type ObjcBool = bool;
+#[cfg(target_arch = "aarch64")]
+const YES: ObjcBool = true;
+#[cfg(target_arch = "aarch64")]
+const NO: ObjcBool = false;
+#[cfg(not(target_arch = "aarch64"))]
+type ObjcBool = i8;
+#[cfg(not(target_arch = "aarch64"))]
+const YES: ObjcBool = 1;
+#[cfg(not(target_arch = "aarch64"))]
+const NO: ObjcBool = 0;
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
@@ -32,9 +47,71 @@ unsafe extern "C" {
     fn class_addMethod(
         class: Id,
         selector: Id,
-        implementation: extern "C" fn(Id, Id) -> bool,
+        implementation: extern "C" fn(Id, Id) -> ObjcBool,
         types: *const c_char,
-    ) -> bool;
+    ) -> ObjcBool;
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct NSEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+// Call the typed implementation directly. A 32-byte struct result would need
+// objc_msgSend_stret on x86_64, but ordinary objc_msgSend on arm64.
+// The caller must check availability and supply the getter's exact return type.
+unsafe fn screen_property<T>(screen: Id, selector: Id) -> T {
+    unsafe {
+        let get =
+            msg!(screen, c"methodForSelector:", unsafe extern "C" fn(Id, Id) -> T, Id => selector);
+        get(screen, selector)
+    }
+}
+
+pub(super) fn pill_top_inset(display_id: u32) -> u32 {
+    unsafe {
+        // mainScreen follows keyboard focus, which may be on a different display.
+        let list = msg!(class(c"NSScreen"), c"screens", Id);
+        let key = msg!(class(c"NSString"), c"stringWithUTF8String:", Id,
+            *const c_char => c"NSScreenNumber".as_ptr());
+        if list.is_null() || key.is_null() {
+            return 0;
+        }
+        for i in 0..msg!(list, c"count", usize) {
+            let screen = msg!(list, c"objectAtIndex:", Id, usize => i);
+            if screen.is_null() {
+                continue;
+            }
+            let devices = msg!(screen, c"deviceDescription", Id);
+            if devices.is_null() {
+                continue;
+            }
+            let number = msg!(devices, c"objectForKey:", Id, Id => key);
+            if number.is_null() || msg!(number, c"unsignedIntValue", u32) != display_id {
+                continue;
+            }
+            let frame: CGRect = screen_property(screen, sel_registerName(c"frame".as_ptr()));
+            let visible: CGRect =
+                screen_property(screen, sel_registerName(c"visibleFrame".as_ptr()));
+            let insets = sel_registerName(c"safeAreaInsets".as_ptr());
+            let safe_top = if msg!(screen, c"respondsToSelector:", ObjcBool, Id => insets) != NO {
+                screen_property::<NSEdgeInsets>(screen, insets).top
+            } else {
+                0.
+            };
+            return appkit_geometry::top_inset(
+                (frame.origin.y, frame.size.height),
+                (visible.origin.y, visible.size.height),
+                safe_top,
+                msg!(screen, c"backingScaleFactor", f64),
+            );
+        }
+    }
+    0
 }
 
 static REDRAW: AtomicBool = AtomicBool::new(false);
@@ -55,7 +132,7 @@ impl Application {
             if app.is_null() {
                 return Err(OverlayError::Unavailable("NSApplication".into()));
             }
-            msg!(app, c"setActivationPolicy:", bool, isize => 1); // Accessory
+            msg!(app, c"setActivationPolicy:", ObjcBool, isize => 1); // Accessory
             msg!(app, c"finishLaunching", ());
             CGDisplayRegisterReconfigurationCallback(display_changed, null());
             Ok(Self(app))
@@ -66,12 +143,12 @@ impl Application {
         unsafe {
             let until = msg!(class(c"NSDate"), c"dateWithTimeIntervalSinceNow:", Id, f64 => 0.004);
             let e = msg!(self.0, c"nextEventMatchingMask:untilDate:inMode:dequeue:", Id,
-                usize => usize::MAX, Id => until, Id => NSDefaultRunLoopMode, bool => true);
+                u64 => u64::MAX, Id => until, Id => NSDefaultRunLoopMode, ObjcBool => YES);
             if !e.is_null() && !windows.as_mut().is_some_and(|w| w.handle(e)) {
                 msg!(self.0, c"sendEvent:", (), Id => e);
             }
             if let Some(w) = windows {
-                if w.visible && w.editing && !msg!(w.pill.0, c"isKeyWindow", bool) {
+                if w.visible && w.editing && msg!(w.pill.0, c"isKeyWindow", ObjcBool) == NO {
                     w.editing = false;
                     w.events.push(UiInput::FocusLost);
                 }
@@ -95,8 +172,8 @@ impl Drop for Application {
 // A borderless panel normally cannot become key. Permit it for the command
 // panel alone. Passive mouse clicks are consumed before AppKit can focus it.
 fn command_class() -> Result<Id, OverlayError> {
-    extern "C" fn can_key(_: Id, _: Id) -> bool {
-        true
+    extern "C" fn can_key(_: Id, _: Id) -> ObjcBool {
+        YES
     }
     let name = c"DeskDiveCommandPanel";
     let existing = class(name);
@@ -111,12 +188,12 @@ fn command_class() -> Result<Id, OverlayError> {
             c"c@:"
         };
         if cls.is_null()
-            || !class_addMethod(
+            || class_addMethod(
                 cls,
                 sel_registerName(c"canBecomeKeyWindow".as_ptr()),
                 can_key,
                 encoding.as_ptr(),
-            )
+            ) == NO
         {
             return Err(OverlayError::Unavailable(
                 "objc_allocateClassPair (NSPanel)".into(),
@@ -139,26 +216,26 @@ impl Panel {
         unsafe {
             let p = msg!(cls, c"alloc", Id);
             let p = msg!(p, c"initWithContentRect:styleMask:backing:defer:", Id,
-                CGRect => rect(0., 0., 1., 1.), usize => 1 << 7, usize => 2, bool => false); // nonactivating, buffered
+                CGRect => rect(0., 0., 1., 1.), usize => 1 << 7, usize => 2, ObjcBool => NO); // nonactivating, buffered
             if p.is_null() {
                 return Err(OverlayError::Unavailable("NSPanel".into()));
             }
-            msg!(p, c"setReleasedWhenClosed:", (), bool => false);
-            msg!(p, c"setOpaque:", (), bool => false);
+            msg!(p, c"setReleasedWhenClosed:", (), ObjcBool => NO);
+            msg!(p, c"setOpaque:", (), ObjcBool => NO);
             msg!(p, c"setBackgroundColor:", (), Id => msg!(class(c"NSColor"), c"clearColor", Id));
-            msg!(p, c"setHasShadow:", (), bool => false);
-            msg!(p, c"setHidesOnDeactivate:", (), bool => false);
+            msg!(p, c"setHasShadow:", (), ObjcBool => NO);
+            msg!(p, c"setHidesOnDeactivate:", (), ObjcBool => NO);
             msg!(p, c"setLevel:", (), isize => 25); // NSStatusWindowLevel
             msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 8)); // all Spaces, full-screen auxiliary
-            msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), bool => true);
-            msg!(p, c"setIgnoresMouseEvents:", (), bool => canvas);
+            msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), ObjcBool => YES);
+            msg!(p, c"setIgnoresMouseEvents:", (), ObjcBool => if canvas { YES } else { NO });
             Ok(Self(p))
         }
     }
 
     fn place(&self, frame: CGRect, content: Id) {
         unsafe {
-            msg!(self.0, c"setFrame:display:", (), CGRect => frame, bool => false);
+            msg!(self.0, c"setFrame:display:", (), CGRect => frame, ObjcBool => NO);
             msg!(self.0, c"setContentView:", (), Id => content);
             msg!(self.0, c"display", ());
         }
@@ -193,8 +270,8 @@ fn image_view(bitmap: &Pixmap, crop: Rect, frame: CGRect) -> Result<Id, OverlayE
     unsafe {
         let rep = msg!(class(c"NSBitmapImageRep"), c"alloc", Id);
         let rep = msg!(rep, c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:", Id,
-            Id => null_mut(), isize => crop.width as isize, isize => crop.height as isize,
-            isize => 8, isize => 4, bool => true, bool => false, Id => NSDeviceRGBColorSpace, isize => row as isize, isize => 32);
+            *mut *mut u8 => null_mut(), isize => crop.width as isize, isize => crop.height as isize,
+            isize => 8, isize => 4, ObjcBool => YES, ObjcBool => NO, Id => NSDeviceRGBColorSpace, isize => row as isize, isize => 32);
         msg!(rep, c"autorelease", Id);
         let dst = msg!(rep, c"bitmapData", *mut u8);
         if dst.is_null() {
@@ -254,7 +331,7 @@ impl Windows {
         let flip = |r: CGRect| {
             rect(
                 r.origin.x,
-                screens[0].points.size.height - r.origin.y - r.size.height,
+                appkit_geometry::flip_y(screens[0].points.size.height, r.origin.y, r.size.height),
                 r.size.width,
                 r.size.height,
             )
@@ -349,7 +426,7 @@ impl Windows {
             unsafe {
                 if editing {
                     msg!(self.pill.0, c"makeKeyWindow", ());
-                    if !msg!(self.pill.0, c"isKeyWindow", bool) {
+                    if msg!(self.pill.0, c"isKeyWindow", ObjcBool) == NO {
                         return Err(OverlayError::Backend("NSPanel.makeKeyWindow".into()));
                     }
                 } else {
@@ -371,10 +448,9 @@ impl Windows {
                 1 => {
                     // leftMouseDown
                     let p = msg!(event, c"locationInWindow", CGPoint);
-                    UiInput::Click(
-                        (p.x * self.scale).floor() as i32,
-                        ((self.bounds.size.height - p.y) * self.scale).floor() as i32,
-                    )
+                    let (x, y) =
+                        appkit_geometry::local_pixel(p.x, p.y, self.bounds.size.height, self.scale);
+                    UiInput::Click(x, y)
                 }
                 10 if self.editing => match msg!(event, c"keyCode", u16) {
                     KeyCode::DELETE => UiInput::Backspace,

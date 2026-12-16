@@ -5,7 +5,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_deskdive");
 #[test]
 fn help_describes_all_four_commands_and_their_options() {
     for (args, options) in [
-        (vec!["--help"], vec!["run", "doctor", "bench", "mcp"]),
+        (
+            vec!["--help"],
+            vec!["run", "doctor", "bench", "mcp", "--hud-top-offset"],
+        ),
         (
             vec!["run", "--help"],
             vec!["--config", "--prompt", "--text-only", "--headless"],
@@ -15,12 +18,15 @@ fn help_describes_all_four_commands_and_their_options() {
             vec!["bench", "--help"],
             vec!["--config", "--output", "--json"],
         ),
-        (vec!["mcp", "--help"], vec!["--config", "--print-config"]),
+        (
+            vec!["mcp", "--help"],
+            vec!["--config", "--print-config", "--headless"],
+        ),
     ] {
         let output = Command::new(BIN).args(&args).output().unwrap();
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
-        let examples = help.split_once("EXAMPLES").expect("missing examples").1;
+        let (usage, examples) = help.split_once("EXAMPLES").expect("missing examples");
         assert!(
             (2..=3).contains(
                 &examples
@@ -32,9 +38,31 @@ fn help_describes_all_four_commands_and_their_options() {
         assert!(help.contains("https://lymvista.github.io/DeskDive/"));
         assert!(!help.contains("--demo"));
         for option in options {
-            assert!(help.contains(option), "Missing {option} in {args:?}");
+            assert!(usage.contains(option), "Missing {option} in {args:?}");
         }
     }
+}
+
+#[test]
+fn printed_mcp_config_preserves_headless_without_starting_a_session() {
+    let output = Command::new(BIN)
+        .args(["mcp", "--headless", "--print-config"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DESKDIVE_SESSION", "invalid")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        config["mcp"]["servers"]["deskdive"]["command"],
+        serde_json::json!([std::fs::canonicalize(BIN).unwrap(), "mcp", "--headless"])
+    );
 }
 
 #[test]
@@ -66,6 +94,23 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
         }}}})
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn printed_mcp_config_keeps_the_hud_top_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(BIN)
+        .args(["--hud-top-offset", "72", "mcp", "--print-config"])
+        .env("HOME", dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command: Vec<String> =
+        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+    assert_eq!(command[1..], ["mcp", "--hud-top-offset", "72"]);
 }
 
 /// The MCP client starts the server later, from its own environment. What was
@@ -1085,6 +1130,9 @@ fn isolated_display() -> Option<(Display, Command)> {
                 &format!(":{number}")[..],
                 "-nolisten",
                 "tcp",
+                // Keep the display alive between the readiness probe and the
+                // first X client, and retain window atoms after that client exits.
+                "-noreset",
                 "-screen",
                 "0",
                 "800x480x24",
@@ -1181,6 +1229,33 @@ fn files_left_by_a_killed_server_are_removed_when_its_display_is_dropped() {
     assert_eq!(lock_owner(number), Some(owner), "SIGKILL leaves the lock");
     drop(display);
     assert_ne!(lock_owner(number), Some(owner));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_mcp_can_observe_without_creating_hud_windows() {
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let Some((display, mut command)) = isolated_display() else {
+        return;
+    };
+    command.args(["mcp", "--headless"]);
+    let requests = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"max_size":[80,48]}}}
+"#;
+    let (status, stderr, frames) = serve_mcp(command, requests);
+    assert!(status.success(), "{stderr}");
+    let obs: serde_json::Value =
+        serde_json::from_str(frames[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(obs["width"], 80);
+    let (conn, _) = x11rb::connect(Some(&format!(":{}", display.number))).unwrap();
+    let canvas = conn
+        .intern_atom(true, b"_DESKDIVE_CANVAS")
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!(canvas.atom, x11rb::NONE);
 }
 
 #[cfg(target_os = "linux")]

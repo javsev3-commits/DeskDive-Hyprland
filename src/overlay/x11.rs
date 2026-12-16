@@ -7,6 +7,7 @@ use x11rb::{
     image::{Image, ImageOrder},
     protocol::{
         Event,
+        randr::ConnectionExt as _,
         render::ConnectionExt as _,
         shape::{ConnectionExt as _, SK, SO},
         xproto::{
@@ -392,6 +393,26 @@ impl Surfaces for Windows {
             width: geom.width.into(),
             height: geom.height.into(),
         })
+    }
+    fn pill_dock(&self) -> Result<Rect, OverlayError> {
+        // The primary RandR monitor hosts the Pill; the root window is the
+        // union of every display, including dead space between them.
+        if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true)
+            && let Ok(reply) = cookie.reply()
+            && let Some(m) = reply
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| reply.monitors.first())
+        {
+            return Ok(Rect {
+                x: m.x.into(),
+                y: m.y.into(),
+                width: m.width.into(),
+                height: m.height.into(),
+            });
+        }
+        self.workspace()
     }
     fn draw(
         &mut self,

@@ -10,6 +10,7 @@ use crate::{
     control::{Action, Envelope, Update},
     desktop::{MouseButton, NormPoint, Rect},
     models::Target,
+    overlay::OverlayShape,
 };
 
 pub(super) fn declarations() -> Vec<Value> {
@@ -39,10 +40,15 @@ pub(super) fn declarations() -> Vec<Value> {
             "type":"object","properties":properties,"required":required
         }})
     };
+    let drawing = |description: &str| {
+        format!(
+            "{description} Use at most one drawing tool call per turn. Use annotate for up to 16 shapes in one update."
+        )
+    };
     vec![
         function(
             "move",
-            "Move the pointer",
+            "Move the pointer to a target.",
             json!({"target":target}),
             &["target"],
         ),
@@ -55,13 +61,13 @@ pub(super) fn declarations() -> Vec<Value> {
         ),
         function(
             "drag",
-            "Drag between targets",
+            "Drag from one target to another.",
             json!({"from":target,"to":target}),
             &["from", "to"],
         ),
         function(
             "scroll",
-            "Scroll at a target",
+            "Scroll at a target. Positive delta scrolls up, negative delta scrolls down.",
             json!({"target":target,"delta":signed}),
             &["target", "delta"],
         ),
@@ -87,29 +93,46 @@ pub(super) fn declarations() -> Vec<Value> {
         function("stop", "Stop the task", json!({}), &[]),
         function(
             "circle",
-            "Circle a normalized point",
+            &drawing("Draw a circle at a point in [0,1] with radius_px > 0."),
             json!({"center":point,"radius_px":{"type":"number","description":"Radius in pixels, greater than zero."}}),
             &["center", "radius_px"],
         ),
         function(
             "box",
-            "Outline a rectangle in desktop pixels",
+            &drawing("Outline a rectangle in desktop pixels."),
             json!({"bounds":rect}),
             &["bounds"],
         ),
         function(
             "arrow",
-            "Draw an arrow between normalized points",
+            &drawing("Draw an arrow between points in [0,1]."),
             json!({"from":point,"to":point}),
             &["from", "to"],
         ),
         function(
             "label",
-            "Label a normalized point",
+            &drawing("Place a text label at a point in [0,1]."),
             json!({"at":point,"text":string}),
             &["at", "text"],
         ),
-        function("clear", "Clear the annotations", json!({}), &[]),
+        function(
+            "annotate",
+            "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. Points use [0,1], boxes use desktop pixels, and radius_px > 0.",
+            json!({"shapes":{
+                "type":"array",
+                "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
+                "items":{"type":"object","properties":{
+                    "circle":{"type":"object","properties":{
+                        "center":point,"radius_px":{"type":"number"}
+                    },"required":["center","radius_px"]},
+                    "box":{"type":"object","properties":{"bounds":rect},"required":["bounds"]},
+                    "arrow":{"type":"object","properties":{"from":point,"to":point},"required":["from","to"]},
+                    "label":{"type":"object","properties":{"at":point,"text":string},"required":["at","text"]}
+                }}
+            }}),
+            &["shapes"],
+        ),
+        function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
             "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
@@ -201,6 +224,75 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
     })
 }
 
+fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
+    Ok(Rect {
+        x: integer(
+            &value["x"],
+            &format!("{field}.x must be a signed 32-bit pixel coordinate"),
+        )?,
+        y: integer(
+            &value["y"],
+            &format!("{field}.y must be a signed 32-bit pixel coordinate"),
+        )?,
+        width: integer(
+            &value["width"],
+            &format!("{field}.width must be a positive 32-bit integer in pixels"),
+        )?,
+        height: integer(
+            &value["height"],
+            &format!("{field}.height must be a positive 32-bit integer in pixels"),
+        )?,
+    })
+}
+
+fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError> {
+    let prefix = format!("shapes[{index}]");
+    let Some(entries) = value.as_object().filter(|entries| entries.len() == 1) else {
+        return Err(invalid(format!(
+            "{prefix} must be an object specifying exactly one of circle, box, arrow or label"
+        )));
+    };
+    let (kind, body) = entries.iter().next().expect("checked len == 1");
+    let kind = match kind.as_str() {
+        "circle" | "box" | "arrow" | "label" => kind.as_str(),
+        _ => {
+            return Err(invalid(format!(
+                "{prefix} must specify one of circle, box, arrow or label"
+            )));
+        }
+    };
+    if !body.is_object() {
+        return Err(invalid(format!("{prefix}.{kind} must be a JSON object")));
+    }
+    match kind {
+        "circle" => Ok(OverlayShape::Circle {
+            center: point(&body["center"], &format!("{prefix}.circle.center"))?,
+            radius_px: body["radius_px"].as_f64().ok_or_else(|| {
+                invalid(format!(
+                    "{prefix}.circle.radius_px must be a positive number in pixels"
+                ))
+            })?,
+        }),
+        "box" => Ok(OverlayShape::Box {
+            bounds: rect(&body["bounds"], &format!("{prefix}.box.bounds"))?,
+        }),
+        "arrow" => Ok(OverlayShape::Arrow {
+            from: point(&body["from"], &format!("{prefix}.arrow.from"))?,
+            to: point(&body["to"], &format!("{prefix}.arrow.to"))?,
+        }),
+        "label" => Ok(OverlayShape::Label {
+            at: point(&body["at"], &format!("{prefix}.label.at"))?,
+            text: body["text"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| invalid(format!("{prefix}.label.text must be a string")))?,
+        }),
+        _ => Err(invalid(format!(
+            "{prefix} must specify one of circle, box, arrow or label"
+        ))),
+    }
+}
+
 fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
         return Ok(Target::Query(query.into()));
@@ -229,6 +321,25 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             .ok_or_else(|| invalid(format!("{key} must be a string")))
     };
     let action = match name {
+        "annotate" => {
+            let shapes = match args.get("shapes") {
+                Some(Value::Array(shapes)) if !shapes.is_empty() && shapes.len() <= 16 => shapes,
+                _ => {
+                    return Err(invalid(
+                        "shapes must contain a non-empty array of 1 to 16 overlay shapes",
+                    ));
+                }
+            };
+            let changes = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, shape)| overlay_shape(shape, i))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Update::SceneDelta {
+                base_revision: 0,
+                changes,
+            });
+        }
         "semantic_action" => {
             return Ok(Update::SemanticAction {
                 intent: string("intent")?,
@@ -288,29 +399,9 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 .as_f64()
                 .ok_or_else(|| invalid("radius_px must be a positive number in pixels"))?,
         },
-        "box" => {
-            let rect = &args["bounds"];
-            Action::Box {
-                bounds: Rect {
-                    x: integer(
-                        &rect["x"],
-                        "bounds.x must be a signed 32-bit pixel coordinate",
-                    )?,
-                    y: integer(
-                        &rect["y"],
-                        "bounds.y must be a signed 32-bit pixel coordinate",
-                    )?,
-                    width: integer(
-                        &rect["width"],
-                        "bounds.width must be a positive 32-bit integer in pixels",
-                    )?,
-                    height: integer(
-                        &rect["height"],
-                        "bounds.height must be a positive 32-bit integer in pixels",
-                    )?,
-                },
-            }
-        }
+        "box" => Action::Box {
+            bounds: rect(&args["bounds"], "bounds")?,
+        },
         "arrow" => Action::Arrow {
             from: point(&args["from"], "from")?,
             to: point(&args["to"], "to")?,
@@ -352,7 +443,11 @@ fn check_target(field: &str, target: &Target) -> Result<(), ModelError> {
     }
 }
 
-/// Also check typed updates arriving from the aggregate adapter.
+fn valid_circle(center: NormPoint, radius_px: f64) -> bool {
+    valid_point(center) && radius_px.is_finite() && radius_px > 0.0
+}
+
+/// Also check typed updates arriving from the aggregate adapter or batch scene deltas.
 pub fn validated(update: Update) -> Result<Update, ModelError> {
     // Only the aggregate gateway supplies typed cancellations here. Preserve
     // the distinction from the locally generated Live tool withdrawal even
@@ -377,6 +472,35 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
         if expected_effect.trim().is_empty() {
             return Err(invalid("expected_effect must describe the expected change"));
         }
+    }
+    if let Update::SceneDelta { changes, .. } = &update {
+        for (i, shape) in changes.iter().enumerate() {
+            match shape {
+                OverlayShape::Circle { center, radius_px } => {
+                    check_point(&format!("shapes[{i}].circle.center"), *center)?;
+                    if !valid_circle(*center, *radius_px) {
+                        return Err(invalid(format!(
+                            "shapes[{i}].circle.radius_px must be a positive number in pixels"
+                        )));
+                    }
+                }
+                OverlayShape::Box { bounds } => {
+                    if bounds.width == 0 || bounds.height == 0 {
+                        return Err(invalid(format!(
+                            "shapes[{i}].box.bounds.width and .height must be positive pixel counts"
+                        )));
+                    }
+                }
+                OverlayShape::Arrow { from, to } => {
+                    check_point(&format!("shapes[{i}].arrow.from"), *from)?;
+                    check_point(&format!("shapes[{i}].arrow.to"), *to)?;
+                }
+                OverlayShape::Label { at, .. } => {
+                    check_point(&format!("shapes[{i}].label.at"), *at)?;
+                }
+            }
+        }
+        return Ok(update);
     }
     let Update::Ready(action) = &update else {
         return Ok(update);
@@ -404,7 +528,7 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
         }
         Action::Circle { center, radius_px } => {
             check_point("center", *center)?;
-            if !radius_px.is_finite() || *radius_px <= 0.0 {
+            if !valid_circle(*center, *radius_px) {
                 return Err(invalid("radius_px must be a positive number in pixels"));
             }
         }
@@ -436,8 +560,17 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub fn event(self, ctx: &Ctx, seq: &mut u64, command_id: String, update: Update) -> BrainEvent {
+    pub fn event(
+        self,
+        ctx: &Ctx,
+        seq: &mut u64,
+        command_id: String,
+        mut update: Update,
+    ) -> BrainEvent {
         *seq += 1;
+        if let Update::SceneDelta { base_revision, .. } = &mut update {
+            *base_revision = self.revision;
+        }
         BrainEvent::Update {
             envelope: Envelope {
                 session_id: ctx.session_id.clone(),
@@ -449,5 +582,101 @@ impl Scene {
             },
             update,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_delta_allows_clear_and_checks_every_shape() {
+        let delta = |changes| Update::SceneDelta {
+            base_revision: 13,
+            changes,
+        };
+        assert_eq!(validated(delta(vec![])).unwrap(), delta(vec![]));
+        let circle = |radius_px| OverlayShape::Circle {
+            center: NormPoint { x: 0.5, y: 0.5 },
+            radius_px,
+        };
+        assert!(validated(delta(vec![circle(0.5); 17])).is_ok());
+        assert!(validated(delta(vec![circle(0.5), circle(f64::INFINITY)])).is_err());
+    }
+
+    #[test]
+    fn annotate_requires_one_to_sixteen_shapes() {
+        let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":0.5}});
+        for count in [0, 16, 17] {
+            let args = json!({"shapes":vec![shape.clone(); count]});
+            assert_eq!(update("annotate", args).is_ok(), count == 16, "{count}");
+        }
+        assert!(update("annotate", json!({})).is_err());
+        assert!(update("annotate", json!({"shapes":shape})).is_err());
+    }
+
+    #[test]
+    fn annotate_reuses_strict_field_parsers_and_reports_indexed_paths() {
+        assert_eq!(
+            update(
+                "annotate",
+                json!({"shapes":[
+                    {"box":{"bounds":{"x":-5.0,"y":0,"width":8.0,"height":1}}}
+                ]})
+            )
+            .unwrap(),
+            Update::SceneDelta {
+                base_revision: 0,
+                changes: vec![OverlayShape::Box {
+                    bounds: Rect {
+                        x: -5,
+                        y: 0,
+                        width: 8,
+                        height: 1,
+                    },
+                }],
+            }
+        );
+
+        let err = update(
+            "annotate",
+            json!({"shapes":[{"circle":{"center":[0.5, 0.5],"radius_px":12}}]}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("shapes[0].circle.center.x"),
+            "{err}"
+        );
+
+        let err = update(
+            "annotate",
+            json!({"shapes":[
+                {"label":{"at":{"x":0.1,"y":0.2},"text":"ok"}},
+                {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":null}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("shapes[1].circle.radius_px"),
+            "{err}"
+        );
+
+        let err = update(
+            "annotate",
+            json!({"shapes":[
+                {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":4},"clear":{}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shapes[0]"), "{err}");
+
+        let err = update("annotate", json!({"shapes":["bad"]})).unwrap_err();
+        assert!(err.to_string().contains("shapes[0]"), "{err}");
+
+        let err = update("annotate", json!({"shapes":[{"PRIVATE":null}]})).unwrap_err();
+        assert!(
+            err.to_string().contains("shapes[0]") && !err.to_string().contains("PRIVATE"),
+            "{err}"
+        );
     }
 }

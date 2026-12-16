@@ -50,6 +50,27 @@ pub(crate) fn workspace() -> io::Result<Rect> {
     }
 }
 
+/// The primary display, whose top-left corner is the virtual-desktop
+/// origin. The Pill docks here rather than in the virtual-desktop union.
+pub(crate) fn primary() -> io::Result<Rect> {
+    let _pixels = PhysicalPixels::enter()?;
+    unsafe {
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        if width <= 0 || height <= 0 {
+            return Err(io::Error::other(
+                "GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN)",
+            ));
+        }
+        Ok(Rect {
+            x: 0,
+            y: 0,
+            width: width as u32,
+            height: height as u32,
+        })
+    }
+}
+
 // A 32-bit top-down DIB has one tightly packed row per scanline. The screen
 // and memory contexts and selected bitmap are all local to the owning thread.
 pub(crate) struct Dib {

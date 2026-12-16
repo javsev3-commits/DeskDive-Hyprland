@@ -1,6 +1,31 @@
 use super::*;
 use crate::ui_copy::*;
 
+// Keep AppKit's bottom-left point coordinates out of the pixel layout.
+#[cfg(any(target_os = "macos", test))]
+pub(super) mod appkit_geometry {
+    pub fn top_inset(
+        (y, height): (f64, f64),
+        (visible_y, visible_height): (f64, f64),
+        safe_top: f64,
+        scale: f64,
+    ) -> u32 {
+        let menu = (y + height) - (visible_y + visible_height);
+        (menu.max(safe_top).max(0.0) * scale.max(0.0)).ceil() as u32
+    }
+
+    pub fn flip_y(primary_height: f64, top: f64, height: f64) -> f64 {
+        primary_height - top - height
+    }
+
+    pub fn local_pixel(x: f64, y: f64, height: f64, scale: f64) -> (i32, i32) {
+        (
+            (x * scale).floor() as i32,
+            ((height - y) * scale).floor() as i32,
+        )
+    }
+}
+
 impl PillState {
     pub fn status(&self) -> &'static str {
         match self {
@@ -38,8 +63,22 @@ pub struct PillLayout {
     pub(super) status: Rect,
 }
 
+/// Default distance from the top of the workspace to the Pill, in pixels.
+pub const DEFAULT_TOP_OFFSET: u32 = 18;
+
 impl PillLayout {
     pub fn new(scene: &Scene, workspace: Rect) -> Self {
+        Self::with_top_offset(scene, workspace, DEFAULT_TOP_OFFSET)
+    }
+
+    /// Dock the Pill `top_offset` pixels below the top of its host display.
+    /// `host` is the physical display hosting the Pill, not the combined
+    /// virtual desktop: on asymmetric multi-monitor layouts the union has
+    /// dead space where no display exists. The offset is clamped so the
+    /// Pill stays fully inside `host`, which lets notched displays move it
+    /// below the camera housing.
+    pub fn with_top_offset(scene: &Scene, host: Rect, top_offset: u32) -> Self {
+        let workspace = host;
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
@@ -67,7 +106,7 @@ impl PillLayout {
                 .saturating_add_unsigned((workspace.width - width) / 2),
             y: workspace
                 .y
-                .saturating_add_unsigned(18.min(workspace.height.saturating_sub(height))),
+                .saturating_add_unsigned(top_offset.min(workspace.height.saturating_sub(height))),
             width,
             height,
         };
@@ -180,5 +219,71 @@ impl PillLayout {
             return Some(BeginEdit);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> Scene {
+        Scene {
+            revision: 0,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1512,
+                height: 982,
+            },
+            shapes: vec![],
+            pill: PillState::Ready,
+        }
+    }
+
+    #[test]
+    fn top_offset_moves_the_pill_below_a_notch() {
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 1512,
+            height: 982,
+        };
+        assert_eq!(PillLayout::new(&scene(), workspace).bounds.y, 18);
+        // ~32pt notch at 2x plus a small gap.
+        assert_eq!(
+            PillLayout::with_top_offset(&scene(), workspace, 72)
+                .bounds
+                .y,
+            72
+        );
+    }
+
+    #[test]
+    fn pill_docks_on_the_host_display_not_the_virtual_desktop() {
+        // A 1920x1080 primary beside a taller portrait display: the union
+        // is 3000x1920, but the Pill must stay on the primary even with a
+        // large offset, never in the dead space below it.
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let layout = PillLayout::with_top_offset(&scene(), host, 10_000);
+        assert_eq!(layout.bounds.y + layout.bounds.height as i32, 1080);
+        assert!(layout.bounds.x >= host.x);
+        assert!(layout.bounds.x + layout.bounds.width as i32 <= host.x + host.width as i32);
+    }
+
+    #[test]
+    fn top_offset_is_clamped_inside_the_workspace() {
+        let workspace = Rect {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 100,
+        };
+        let layout = PillLayout::with_top_offset(&scene(), workspace, 10_000);
+        assert_eq!(layout.bounds.y + layout.bounds.height as i32, 120);
     }
 }

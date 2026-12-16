@@ -1,7 +1,11 @@
 //! Shared transport for model streams. Dropping a stream drops its producer and socket.
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 
-use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt, io::AsyncBufReadExt, stream};
+use futures::{
+    FutureExt, SinkExt, StreamExt, TryStreamExt,
+    io::{AsyncBufReadExt, AsyncReadExt},
+    stream,
+};
 use reqwest::{
     Client, RequestBuilder,
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -258,6 +262,81 @@ pub fn invalid_response() -> ModelError {
     ModelError::Protocol("Malformed model event".into())
 }
 
+// Treat even the provider's code and type as untrusted. Reject the entire
+// field instead of truncating a credential or URL into a plausible label.
+fn error_label(value: &Value) -> Option<String> {
+    if value.is_i64() || value.is_u64() {
+        return Some(value.to_string());
+    }
+    let label = value.as_str()?;
+    if label.len() > 48
+        || label == "error"
+        || !label.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        || (label.len() >= 16 && label.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let lower = label.to_ascii_lowercase();
+    if [
+        "token",
+        "key",
+        "secret",
+        "bearer",
+        "password",
+        "credential",
+        "auth",
+        "sk_",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return None;
+    }
+    Some(label.to_owned())
+}
+
+pub(super) fn provider_message(prefix: &str, error: &Value) -> String {
+    match error_label(&error["code"]).or_else(|| error_label(&error["type"])) {
+        Some(label) => format!("{prefix} ({label})"),
+        None => prefix.to_owned(),
+    }
+}
+
+fn check_error(value: &Value, prefix: &str) -> Result<(), ModelError> {
+    let error = if !value["error"].is_null() {
+        &value["error"]
+    } else if value["type"] == "error" {
+        value
+    } else {
+        return Ok(());
+    };
+    Err(ModelError::Protocol(provider_message(prefix, error)))
+}
+
+async fn http_error(response: reqwest::Response) -> ModelError {
+    let code = response.status().as_u16();
+    let status = format!("HTTP {code}");
+    // The transcription streaming probe matches these exact strings to retry.
+    if matches!(code, 400 | 422 | 501) && response.url().path().ends_with("/audio/transcriptions") {
+        return ModelError::Transport(status);
+    }
+    let mut body = Vec::new();
+    let mut reader = response
+        .bytes_stream()
+        .map_err(io::Error::other)
+        .into_async_read()
+        .take(4096);
+    if reader.read_to_end(&mut body).await.is_ok()
+        && let Ok(value) = serde_json::from_slice::<Value>(&body)
+    {
+        return ModelError::Transport(provider_message(&status, &value["error"]));
+    }
+    ModelError::Transport(status)
+}
+
 fn ws_error(_: WsError) -> ModelError {
     ModelError::Transport("WebSocket connection failed".into())
 }
@@ -283,9 +362,7 @@ pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
             msg if msg.is_text() || msg.is_binary() => {
                 let value: Value =
                     serde_json::from_slice(&msg.into_data()).map_err(|_| invalid_response())?;
-                if value.get("error").is_some_and(|e| !e.is_null()) || value["type"] == "error" {
-                    return Err(ModelError::Protocol("Provider rejected the request".into()));
-                }
+                check_error(&value, "Provider rejected the request")?;
                 return Ok(Some(value));
             }
             _ => {}
@@ -309,10 +386,7 @@ impl Records {
             .await
             .map_err(|_| ModelError::Transport("HTTP request failed".into()))?;
         if !response.status().is_success() {
-            return Err(ModelError::Transport(format!(
-                "HTTP {}",
-                response.status().as_u16()
-            )));
+            return Err(http_error(response).await);
         }
         let single = response
             .headers()
@@ -367,9 +441,7 @@ impl Records {
             return Ok(None);
         }
         let value: Value = serde_json::from_str(data).map_err(|_| invalid_response())?;
-        if value.get("error").is_some_and(|e| !e.is_null()) || value["type"] == "error" {
-            return Err(ModelError::Protocol("Provider reported an error".into()));
-        }
+        check_error(&value, "Provider reported an error")?;
         Ok(Some(value))
     }
 }
