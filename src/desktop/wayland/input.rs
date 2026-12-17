@@ -36,6 +36,8 @@ use super::*;
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
+const REL_X: u16 = 0x00;
+const REL_Y: u16 = 0x01;
 const REL_WHEEL: u16 = 0x08;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
@@ -111,7 +113,9 @@ impl Uinput {
         ioctl(UI_SET_EVBIT, EV_KEY.into())?;
         ioctl(UI_SET_EVBIT, EV_REL.into())?;
         ioctl(UI_SET_EVBIT, EV_SYN.into())?;
-        ioctl(UI_SET_RELBIT, REL_WHEEL.into())?;
+        for axis in [REL_X, REL_Y, REL_WHEEL] {
+            ioctl(UI_SET_RELBIT, axis.into())?;
+        }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             ioctl(UI_SET_KEYBIT, code.into())?;
         }
@@ -329,6 +333,14 @@ fn cursor(hyprland: &hyprland::Hyprland) -> Result<(f64, f64), DesktopError> {
     let cursor: Cursor = serde_json::from_slice(&raw)
         .map_err(|e| DesktopError::Backend(format!("Hyprland cursorpos: {e}")))?;
     Ok((cursor.x, cursor.y))
+}
+
+/// Which way to step off logical column `px` without leaving its monitor.
+fn nudge(monitors: &[WaylandMonitor], px: i32) -> i32 {
+    let at_left_edge = monitors
+        .iter()
+        .any(|m| (m.logical.x..m.logical.x + 4).contains(&px));
+    if at_left_edge { 1 } else { -1 }
 }
 
 #[derive(Debug, Deserialize)]
@@ -553,11 +565,20 @@ impl Injector {
         track.drift(cursor(&self.hyprland)?);
         dispatch(
             &self.hyprland,
-            &format!("hl.dsp.cursor.move({{ x = {px}, y = {py} }})"),
+            &format!("hl.dsp.cursor.move({{ x = {px}.5, y = {py}.5 }})"),
             &format!("movecursor {px} {py}"),
         )?;
         track.expected = Some((f64::from(px), f64::from(py)));
-        Ok(())
+        // Hyprland does not end the pointer event of a warp, so the window
+        // would not react to it yet and GTK would drop a wheel step that
+        // follows. Real motion ends it: one pixel and back, from the middle of
+        // the pixel so that rounding cannot leave the cursor on another one.
+        let step = nudge(monitors, px);
+        self.device.lock().unwrap().emit(&[
+            (EV_REL, REL_X, step),
+            (EV_SYN, 0, 0),
+            (EV_REL, REL_X, -step),
+        ])
     }
 
     pub(super) fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
@@ -746,6 +767,17 @@ mod tests {
         ];
         let (x, y) = Injector::to_logical(&monitors, 3839, 2159).unwrap();
         assert_eq!((x.floor(), y.floor()), (1919.0, 1079.0));
+    }
+
+    #[test]
+    fn the_nudge_after_a_move_stays_on_its_own_monitor() {
+        let monitors = [
+            monitor((0, 0, 3840, 2160), (0, 0, 1920, 1080)),
+            monitor((3840, 0, 1920, 1080), (1920, 0, 1920, 1080)),
+        ];
+        for (px, step) in [(0, 1), (960, -1), (1919, -1), (1920, 1), (3839, -1)] {
+            assert_eq!(nudge(&monitors, px), step, "{px}");
+        }
     }
 
     #[test]

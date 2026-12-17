@@ -35,6 +35,11 @@ layout, nothing is written to your config, and the setting is applied again
 after a config reload. `?`, `+` or a lone `A` add Shift by themselves; in a
 chord, `ctrl+A` means `ctrl+a`.
 
+Hyprland does not finish the pointer event of a cursor jump, so a window would
+not see the move yet, and GTK would drop the first wheel step after it. DeskDive
+follows every jump with one pixel of real motion and back, which ends on the
+same pixel.
+
 Requirements: Hyprland, `grim`, `wtype`, `zenity`, `notify-send`, and write
 access to `/dev/uinput` (a udev ACL or the `input` group).
 
