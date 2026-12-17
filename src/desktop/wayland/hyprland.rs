@@ -430,7 +430,13 @@ fn discover_signature(
         .filter(|entry| entry.path().join(".socket.sock").exists())
         .filter(|entry| lock_matches_display(&entry.path().join("hyprland.lock"), wayland_display))
         .filter_map(|entry| {
-            let started = entry.path().join("hyprland.lock").metadata().ok()?.modified().ok()?;
+            let started = entry
+                .path()
+                .join("hyprland.lock")
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?;
             Some((started, entry.file_name()))
         })
         .max_by_key(|(started, _)| *started)

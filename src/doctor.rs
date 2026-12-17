@@ -214,6 +214,11 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             "",
         );
     }
+    #[cfg(feature = "wayland")]
+    if deskdive::desktop::wayland::on_hyprland() {
+        hyprland_input(report, desktop.capabilities().input_injection);
+        return Ok(());
+    }
     report.check(
         "Input injection",
         false,
@@ -221,6 +226,50 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
         "use --session x11 to drive XWayland windows only",
     );
     Ok(())
+}
+
+/// Hyprland input is opt-in and leans on a few programs. Each missing one fails
+/// differently, so name them all rather than only the first.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn hyprland_input(report: &mut Report, injection: bool) {
+    let enabled = std::env::var("DESKDIVE_WAYLAND_INPUT").as_deref() == Ok("1");
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .map_or_else(|e| e.to_string(), |_| "writable".into());
+    report.check(
+        "/dev/uinput",
+        writable == "writable",
+        format!("{writable} (clicks, scrolling and key chords)"),
+        "give your user write access to /dev/uinput (a udev rule, or the input group)",
+    );
+    for (tool, purpose, package) in [
+        ("wtype", "typing text", "wtype"),
+        (
+            "zenity",
+            "confirmation dialogs; destructive actions are denied without it",
+            "zenity",
+        ),
+        ("notify-send", "status notifications", "libnotify"),
+    ] {
+        let found = std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()));
+        report.check(tool, found, purpose, format!("install {package}"));
+    }
+    report.check(
+        "Input injection",
+        injection,
+        match (injection, enabled) {
+            (true, _) => "available on Hyprland",
+            (false, false) => "off; it is opt-in on Hyprland",
+            (false, true) => "enabled, but the virtual input device could not be created",
+        },
+        if enabled {
+            "fix /dev/uinput above"
+        } else {
+            "DESKDIVE_WAYLAND_INPUT=1 deskdive doctor --session wayland"
+        },
+    );
 }
 
 async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), super::Error> {

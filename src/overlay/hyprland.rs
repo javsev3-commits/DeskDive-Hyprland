@@ -11,11 +11,11 @@
 //! Annotations are not drawn; this overlay is only the safety surface. Without
 //! `zenity` the overlay is not created and reviews time out as denied.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -33,6 +33,32 @@ pub struct HyprlandOverlay {
     review: Arc<AtomicU64>,
     last: Mutex<Option<PillState>>,
     alive: Arc<AtomicBool>,
+}
+
+/// A control file that is raised by touching it. It is never removed here: an MCP
+/// host may run several DeskDive processes, and each of them has to see a stop.
+/// A file left over from before this process started does not count.
+struct Flag {
+    path: PathBuf,
+    seen: Option<SystemTime>,
+}
+
+impl Flag {
+    fn new(path: PathBuf) -> Self {
+        let seen = Self::touched(&path);
+        Self { path, seen }
+    }
+
+    fn touched(path: &Path) -> Option<SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+
+    fn raised(&mut self) -> bool {
+        let now = Self::touched(&self.path);
+        let raised = now.is_some() && now != self.seen;
+        self.seen = now;
+        raised
+    }
 }
 
 impl Drop for HyprlandOverlay {
@@ -71,20 +97,17 @@ impl HyprlandOverlay {
     }
 
     fn watch_control_files(&self) {
-        let (stop, resume) = (
-            Self::runtime_dir().join("deskdive.stop"),
-            Self::runtime_dir().join("deskdive.resume"),
-        );
-        let _ = (std::fs::remove_file(&stop), std::fs::remove_file(&resume));
+        let mut stop = Flag::new(Self::runtime_dir().join("deskdive.stop"));
+        let mut resume = Flag::new(Self::runtime_dir().join("deskdive.resume"));
         let tx = self.events.clone();
         let alive = Arc::clone(&self.alive);
         std::thread::spawn(move || {
             while alive.load(Ordering::SeqCst) {
                 std::thread::sleep(POLL);
-                if std::fs::remove_file(&stop).is_ok() {
+                if stop.raised() {
                     let _ = tx.send(OverlayEvent::StopClicked);
                 }
-                if std::fs::remove_file(&resume).is_ok() {
+                if resume.raised() {
                     let _ = tx.send(OverlayEvent::ResumeClicked);
                 }
             }
@@ -95,13 +118,22 @@ impl HyprlandOverlay {
         self.review.store(review_id, Ordering::SeqCst);
         let current = Arc::clone(&self.review);
         let tx = self.events.clone();
-        let text = format!(
-            "DeskDive wants to do this on your desktop:\n\n{summary}\n\nAllow it?"
-        );
+        let text = format!("DeskDive wants to do this on your desktop:\n\n{summary}\n\nAllow it?");
         let secs = timeout.as_secs().max(1).to_string();
         std::thread::spawn(move || {
-            let child = Command::new("zenity")
-                .args(["--question", "--title=DeskDive: confirm action", "--ok-label=Allow", "--cancel-label=Deny", "--default-cancel", "--width=440", "--timeout", &secs])
+            let mut zenity = Command::new("zenity");
+            end_with_parent(&mut zenity);
+            let child = zenity
+                .args([
+                    "--question",
+                    "--title=DeskDive: confirm action",
+                    "--ok-label=Allow",
+                    "--cancel-label=Deny",
+                    "--default-cancel",
+                    "--width=440",
+                    "--timeout",
+                    &secs,
+                ])
                 .arg(format!("--text={text}"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -118,6 +150,19 @@ impl HyprlandOverlay {
                     OverlayEvent::CancelClicked(review_id)
                 });
             }
+        });
+    }
+}
+
+/// Have the kernel end `command` when DeskDive dies, even from SIGKILL. An
+/// orphaned dialog would ask about an action nobody will take.
+fn end_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe and touches only the new child.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
         });
     }
 }
@@ -169,7 +214,9 @@ impl Overlay for HyprlandOverlay {
                     }
                     other => {
                         self.review.store(0, Ordering::SeqCst);
-                        if matches!(other, PillState::Running) && !matches!(last.as_ref(), Some(PillState::Running)) {
+                        if matches!(other, PillState::Running)
+                            && !matches!(last.as_ref(), Some(PillState::Running))
+                        {
                             notify("Controlling your desktop. Press your stop hotkey to halt it.");
                         }
                         if matches!(other, PillState::Terminated) {
@@ -204,5 +251,32 @@ impl Overlay for HyprlandOverlay {
 
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         async { Ok(()) }.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_process_sees_each_touch_of_a_control_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deskdive.stop");
+        let touch = |secs| {
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        touch(1);
+        // Left over from an earlier session.
+        let (mut a, mut b) = (Flag::new(path.clone()), Flag::new(path.clone()));
+        assert!(!a.raised() && !b.raised());
+        touch(2);
+        assert!(a.raised() && b.raised());
+        assert!(!a.raised() && !b.raised());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!a.raised() && !b.raised());
+        touch(2);
+        assert!(a.raised() && b.raised());
     }
 }

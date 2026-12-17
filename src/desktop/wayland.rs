@@ -1201,7 +1201,20 @@ fn map_spectacle_frame(
 }
 
 fn unavailable() -> DesktopError {
-    DesktopError::Unavailable("Wayland input".into())
+    DesktopError::Unavailable(
+        "Wayland input (on Hyprland, set DESKDIVE_WAYLAND_INPUT=1 and check `deskdive doctor --session wayland`)"
+            .into(),
+    )
+}
+
+/// Focus a window in a Hyprland session. `None` when this is not one.
+pub fn focus_window(target: &str) -> Option<Result<(), DesktopError>> {
+    input::focus_window(target)
+}
+
+/// Whether this is a Hyprland session, the only one with Wayland input.
+pub fn on_hyprland() -> bool {
+    hyprland::Hyprland::from_env().is_some()
 }
 
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
@@ -1432,16 +1445,26 @@ impl Driver for WaylandDesktop {
         }
     }
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        self.input.as_ref().ok_or_else(unavailable)?.button(button, pressed)
+        self.input
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .button(button, pressed)
     }
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
         self.input.as_ref().ok_or_else(unavailable)?.wheel(delta)
     }
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        self.input.as_ref().ok_or_else(unavailable)?.key(key, pressed)
+        self.input
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .key(key, pressed)
     }
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        self.input.as_ref().ok_or_else(unavailable)?.type_text(text).await
+        self.input
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .type_text(text)
+            .await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         match &self.input {

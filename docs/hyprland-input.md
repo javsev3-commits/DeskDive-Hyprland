@@ -9,15 +9,18 @@ It is **off by default**. Enable it with:
 DESKDIVE_WAYLAND_INPUT=1 deskdive mcp --session wayland
 ```
 
-Build with `cargo build --release --features wayland`.
+Build with `cargo build --release --features wayland`. Check the setup with
+`DESKDIVE_WAYLAND_INPUT=1 deskdive doctor --session wayland`, which reports each
+requirement below.
 
 ## What it uses
 
 | Job | Mechanism |
 |---|---|
 | Move the pointer | Hyprland's request socket: `dispatch hl.dsp.cursor.move` (legacy `movecursor` as fallback) |
-| Click, wheel, key chords | One virtual `uinput` device (`/dev/uinput`, US-layout key codes) |
+| Click, wheel, key chords | One virtual `uinput` device (`/dev/uinput`), given a US layout |
 | Type text | `wtype` (any Unicode, independent of the layout) |
+| Focus a window | Hyprland's request socket (`focus_window`: window id, exact title or class, or part of one) |
 | Confirm dialog | `zenity`, owned by the compositor, not the model |
 | Stop | `touch $XDG_RUNTIME_DIR/deskdive.stop` (bind it to a key) |
 | Takeover | The cursor is polled; movement DeskDive did not cause pauses the session |
@@ -26,6 +29,12 @@ DeskDive finds the running Hyprland by itself, so it also works when an MCP
 host launches it without `HYPRLAND_INSTANCE_SIGNATURE`. `wtype` is run with a
 UTF-8 locale for the same reason.
 
+Key chords use US key positions, so DeskDive sets a US layout on its own virtual
+keyboard (`deskdive-virt-<pid>`) through Hyprland. Your keyboards keep their
+layout, nothing is written to your config, and the setting is applied again
+after a config reload. `?`, `+` or a lone `A` add Shift by themselves; in a
+chord, `ctrl+A` means `ctrl+a`.
+
 Requirements: Hyprland, `grim`, `wtype`, `zenity`, `notify-send`, and write
 access to `/dev/uinput` (a udev ACL or the `input` group).
 
@@ -33,7 +42,8 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 
 * Destructive actions open a `zenity` Allow/Deny dialog. Deny, close, or no
   answer before the deadline cancels the action. While it is open the controller
-  accepts no other action.
+  accepts no other action, and no DeskDive process presses or types anything.
+  The dialog closes if DeskDive dies.
 * Stop hotkey. Copy `scripts/hyprland/deskdive-stop` and `deskdive-resume` onto
   your `PATH`, then bind the stop script (Hyprland Lua config):
 
@@ -43,15 +53,28 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 
   A stop terminates the session: even observation is refused until the agent
   calls `session_resume` (after you agree). `deskdive-resume` clears a stale
-  stop request and asks the controller to resume.
-* Moving the real mouse pauses the session.
+  stop request and asks the controller to resume. Both reach every running
+  DeskDive process, since an MCP host may start several.
+* Moving the real mouse while DeskDive acts pauses the session. Slow movement
+  adds up, so about 6 logical pixels in any direction are enough.
+* Text is typed in runs of 20 characters. A stop, a takeover or a change of the
+  focused window ends it after the current run, within about 0.15 seconds. A run
+  is not cut short, because that would leave a key held down and repeating.
 
 ## Known gaps
 
 * Physical **keyboard** and button takeover is not detected, and neither is
   double-Escape. Both need read access to `/dev/input`, which this fork does not
   open. Use the Stop hotkey.
-* Chords and single keys use US-layout key codes. Typed text is unaffected.
+* A character that is not on a US keyboard (`ñ`, `€`) cannot be part of a chord.
+  Use `text` to type it.
+* Typing runs at roughly 220 characters a second. Prefer the clipboard for long
+  text.
+* Hyprland moves the cursor when the focus jumps to another window. If that
+  happens during an action for a reason DeskDive did not cause, it counts as a
+  takeover and pauses the session.
+* Chords that close a window (`super+w`, `alt+F4`) are not confirmed; upstream's
+  rules only cover deletion and submission.
 * Annotations are not drawn; the overlay is only the safety surface. The full
   `wlr-layer-shell` HUD from upstream PR 9 would replace it.
 

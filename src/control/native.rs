@@ -21,6 +21,18 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     let mut command = launcher(intent, target)?;
+    // wmctrl only knows X11 windows, so ask Hyprland when it is the compositor.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    if intent == "focus_window" {
+        let name = target.to_owned();
+        let focused =
+            tokio::task::spawn_blocking(move || crate::desktop::wayland::focus_window(&name))
+                .await
+                .map_err(|e| DesktopError::Backend(e.to_string()))?;
+        if let Some(result) = focused {
+            return Ok(result?);
+        }
+    }
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
