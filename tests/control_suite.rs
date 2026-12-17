@@ -597,6 +597,9 @@ async fn destructive_intents_labels_shell_commands_and_chords_all_gate_before_mo
         Update::Ready(Action::Key {
             chord: vec!["CTRL".into(), "Backspace".into()],
         }),
+        Update::Ready(Action::Key {
+            chord: vec!["Super".into(), "w".into()],
+        }),
         Update::Ready(Action::Click {
             target: Target::Query("Send email".into()),
             button: MouseButton::Left,

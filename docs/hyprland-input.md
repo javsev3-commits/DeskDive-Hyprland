@@ -44,6 +44,11 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
   answer before the deadline cancels the action. While it is open the controller
   accepts no other action, and no DeskDive process presses or types anything.
   The dialog closes if DeskDive dies.
+* Shortcuts that close a window, a tab or an app count as destructive: `w` or
+  `q` with Super/Cmd or Ctrl, and `F4` with Alt or Ctrl, whatever else is held.
+  This goes by the usual meaning of the keys, so a shortcut you have bound to
+  something else (or Ctrl+W deleting a word in a terminal) asks too, and a
+  custom close shortcut on other keys does not.
 * Stop hotkey. Copy `scripts/hyprland/deskdive-stop` and `deskdive-resume` onto
   your `PATH`, then bind the stop script (Hyprland Lua config):
 
@@ -73,8 +78,6 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 * Hyprland moves the cursor when the focus jumps to another window. If that
   happens during an action for a reason DeskDive did not cause, it counts as a
   takeover and pauses the session.
-* Chords that close a window (`super+w`, `alt+F4`) are not confirmed; upstream's
-  rules only cover deletion and submission.
 * Annotations are not drawn; the overlay is only the safety surface. The full
   `wlr-layer-shell` HUD from upstream PR 9 would replace it.
 

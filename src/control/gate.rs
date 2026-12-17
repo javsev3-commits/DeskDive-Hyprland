@@ -138,6 +138,17 @@ pub(super) fn acts_on_desktop(update: &Update) -> bool {
     }
 }
 
+/// Whether a lowercase chord closes a window, a tab or the app, which can lose
+/// unsaved work. Extra modifiers still count: ctrl+shift+w closes a browser
+/// window and cmd+shift+q logs out of macOS.
+fn closes_window(chord: &str) -> bool {
+    let held = |names: &[&str]| chord.split(['+', ' ']).any(|key| names.contains(&key));
+    let ctrl = held(&["ctrl", "control"]);
+    let alt = held(&["alt", "option"]);
+    let logo = held(&["super", "win", "windows", "meta", "cmd", "command"]);
+    (held(&["w", "q"]) && (ctrl || logo)) || (held(&["f4"]) && (ctrl || alt))
+}
+
 pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Gate {
     let review = match update {
         Update::Ready(Action::Key { chord }) => {
@@ -145,10 +156,11 @@ pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Ga
                 return Gate::Block("Empty key chord".into());
             }
             let chord = chord.join("+").to_ascii_lowercase();
-            chord.split(['+', ' ']).any(|key| {
-                matches!(key, "delete" | "del" | "backspace")
-                    || (matches!(key, "enter" | "return") && chord.contains('+'))
-            })
+            closes_window(&chord)
+                || chord.split(['+', ' ']).any(|key| {
+                    matches!(key, "delete" | "del" | "backspace")
+                        || (matches!(key, "enter" | "return") && chord.contains('+'))
+                })
         }
         Update::Ready(Action::Text(text)) => shell(text),
         Update::Ready(
@@ -237,6 +249,43 @@ mod tests {
             button,
             count,
         })
+    }
+
+    #[test]
+    fn chords_that_close_a_window_need_confirmation() {
+        let reviewed = |chord: &str| {
+            let chord = chord.split('+').map(str::to_owned).collect();
+            let update = Update::Ready(Action::Key { chord });
+            matches!(
+                classify(&update, 1, Duration::from_secs(1)),
+                Gate::Review { .. }
+            )
+        };
+        for chord in [
+            "super+w",
+            "Super+Q",
+            "WIN+w",
+            "windows+w",
+            "meta+q",
+            "cmd+W",
+            "command+q",
+            "ctrl+w",
+            "Control+Q",
+            "ctrl+shift+w",
+            "shift+super+q",
+            "w+super",
+            "alt+F4",
+            "option+f4",
+            "ctrl+F4",
+        ] {
+            assert!(reviewed(chord), "{chord}");
+        }
+        for chord in [
+            "w", "q", "W", "shift+w", "alt+w", "F4", "shift+F4", "super+e", "super+1", "ctrl+a",
+            "ctrl+Tab", "alt+Left", "Down",
+        ] {
+            assert!(!reviewed(chord), "{chord}");
+        }
     }
 
     #[test]
