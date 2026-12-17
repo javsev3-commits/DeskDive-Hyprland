@@ -16,11 +16,12 @@ Issue:
 
 ## AI Assistance
 
-<!-- AI-assisted and AI-written code is welcome. Write "None", or briefly note the tool/model used and confirm what was reviewed and tested. -->
+<!-- AI-assisted and AI-written code is welcome. Write "None", or briefly note the tool/model used and what was tested. -->
 
 ## Checklist
 
 - [ ] Change stays focused on a single concern; any core trait, safety-gate, or new-dependency trade-offs (including binary-size impact) are explained above.
-- [ ] I ran the required local checks (`fmt`, `clippy`, `test`) and tested the changed behavior myself.
-- [ ] If AI tools were used, I reviewed the full diff line by line, understand every change, and tested it per `CONTRIBUTING.md`.
+- [ ] I ran the required local checks (`fmt`, `clippy`, `test`) and verified the changed behavior (with real hardware/repro results above).
+- [ ] If AI tools were used, I disclosed the tool/workflow above.
+- [ ] *(Optional)* I also reviewed the full diff line by line myself.
 - [ ] Diff contains no secrets, unrelated formatting/refactors, or license-incompatible dependencies (`MIT OR Apache-2.0`).

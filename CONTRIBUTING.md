@@ -34,11 +34,10 @@ Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for i
 Every PR using AI tools must meet the same standards:
 
 1. Keep the change focused on a single concern (and discuss core trait, safety-gate, or major dependency changes early).
-2. Have a human review the full diff line by line, understand every line changed, and be able to explain it.
-3. Actually test the modified behavior (automated checks plus real hardware or concrete reproduction where applicable).
-4. Briefly note the tool/model used and what was verified in the PR template.
+2. Actually test the modified behavior (automated checks plus real hardware or concrete reproduction where applicable).
+3. Briefly note the tool/model used and what was tested in the PR template (checking whether a human also read the diff line by line is optional, and simply helps reviewers know where to focus).
 
-Unreviewed or untested PRs (whether written by a human or AI), or diffs padded with unrelated defensive refactors, may be closed without review.
+Untested PRs (whether written by a human or AI), or diffs padded with unrelated defensive refactors, may be closed without review.
 
 ## Review cadence and community testing
 
