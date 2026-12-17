@@ -1,0 +1,3 @@
+#!/bin/sh
+rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+touch "$rt/wayland-control.stop" "$rt/deskdive.stop" && notify-send "Claude desktop control" "Stopped" 2>/dev/null; echo stopped

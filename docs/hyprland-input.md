@@ -73,6 +73,34 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
   focused window ends it after the current run, within about 0.15 seconds. A run
   is not cut short, because that would leave a key held down and repeating.
 
+## Companion server: wayland-control
+
+`scripts/hyprland/wayland-control/server.py` is a small Python MCP server for the
+same desktop, for hosts that want window-level tools. It adds `list_windows`,
+`focus_window`, `screenshot_window` and `click_window` (which works on a window
+on another workspace and refuses a click that another window would take), next to
+`screenshot`, `mouse_move`, `click`, `type_text`, `press_key` and `scroll`. It
+shares DeskDive's safety model: a stop file, takeover detection (pointer drift of
+40 logical pixels), a `zenity` Allow/Deny dialog for risky keys and text, and
+refusing to act while either tool's dialog is open. Every action is appended to
+`~/.local/state/wayland-control/actions.log`, with the first 60 characters of
+typed text, so do not have it type passwords.
+
+Needs `grim`, `hyprctl`, `wtype`, `zenity` and a running `ydotoold`. Copy it
+somewhere stable and register it with your MCP host:
+
+```json
+"wayland-control": {
+  "command": "python3",
+  "args": ["-I", "/path/to/wayland-control/server.py"]
+}
+```
+
+`scripts/hyprland/wlc-stop` stops both tools at once and `wlc-resume` clears the
+stop (the agent then calls `session_resume`). Bind `wlc-stop` instead of
+`deskdive-stop` if you run both. Tests: `python3 -B test_server.py`, in the same
+directory.
+
 ## Known gaps
 
 * A pause or stop lives in the DeskDive process. If the MCP host restarts it, the

@@ -1,0 +1,4 @@
+#!/bin/sh
+rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+rm -f "$rt/wayland-control.stop" "$rt/deskdive.stop"; touch "$rt/deskdive.resume"
+echo "resumed - also ask Claude to call session_resume"
