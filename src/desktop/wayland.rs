@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use zbus::{Fd, OwnedVariant, Variant};
 
 mod hyprland;
+mod input;
 
 use super::kwin::{self, LogicalOutput};
 use super::*;
@@ -35,6 +36,8 @@ pub struct WaylandDesktop {
     capture: Arc<Mutex<CaptureTool>>,
     /// Present in a Hyprland session using grim: the compositor's own monitors.
     hyprland: Option<hyprland::Hyprland>,
+    /// Pointer and keyboard injection, only in an opted-in Hyprland session.
+    input: Option<Arc<input::Injector>>,
 }
 
 /// `observe` runs on a clone. The monitor list and Hyprland capture mode are
@@ -47,6 +50,7 @@ impl Clone for WaylandDesktop {
             monitors: Arc::new(Mutex::new(self.monitors.lock().unwrap().clone())),
             capture: Arc::clone(&self.capture),
             hyprland: self.hyprland.clone(),
+            input: self.input.clone(),
         }
     }
 }
@@ -1221,11 +1225,17 @@ impl WaylandDesktop {
             },
             logical: bounds,
         };
+        let hyprland = hyprland::Hyprland::from_env();
+        let input = hyprland
+            .as_ref()
+            .and_then(input::Injector::open)
+            .map(Arc::new);
         let desktop = Self {
             core: Arc::default(),
             monitors: Arc::new(Mutex::new(vec![monitor])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
-            hyprland: hyprland::Hyprland::from_env(),
+            hyprland,
+            input,
         };
         desktop.refresh_hyprland();
         Ok(desktop)
@@ -1258,6 +1268,7 @@ impl WaylandDesktop {
                     monitors: Arc::new(Mutex::new(vec![monitor])),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
                     hyprland: None,
+                    input: None,
                 });
             }
             Err(discovery) => return Err(discovery),
@@ -1268,6 +1279,7 @@ impl WaylandDesktop {
                 monitors: Arc::new(Mutex::new(monitors)),
                 capture: Arc::new(Mutex::new(CaptureTool::KWin)),
                 hyprland: None,
+                input: None,
             }),
             Err(primary) if kwin_error_is_unavailable(&primary) => {
                 let monitors = fallback_monitors_from_outputs(&outputs)?;
@@ -1285,6 +1297,7 @@ impl WaylandDesktop {
                     monitors: Arc::new(Mutex::new(monitors)),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
                     hyprland: None,
+                    input: None,
                 })
             }
             Err(primary) => Err(primary),
@@ -1407,31 +1420,42 @@ impl Driver for WaylandDesktop {
         }))
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        Ok(None)
+        match &self.input {
+            Some(input) => input.pointer(&self.monitors.lock().unwrap()),
+            None => Ok(None),
+        }
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        match &self.input {
+            Some(input) => input.move_to(&self.monitors.lock().unwrap(), x, y),
+            None => Err(unavailable()),
+        }
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        self.input.as_ref().ok_or_else(unavailable)?.button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.input.as_ref().ok_or_else(unavailable)?.wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        self.input.as_ref().ok_or_else(unavailable)?.key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        self.input.as_ref().ok_or_else(unavailable)?.type_text(text).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        match &self.input {
+            // Pointer takeover only; physical keys need /dev/input access.
+            Some(input) => Arc::clone(input).takeover_events(),
+            // An error here would end the whole session, including observation.
+            None => Box::pin(futures::stream::pending()),
+        }
     }
     fn caps(&self) -> Capabilities {
         Capabilities {
             capture: true,
+            input_injection: self.input.is_some(),
+            physical_input_monitoring: self.input.is_some(),
             ..Capabilities::default()
         }
     }
@@ -1466,6 +1490,7 @@ mod tests {
             }])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
             hyprland: None,
+            input: None,
         }
     }
 

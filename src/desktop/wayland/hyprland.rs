@@ -145,6 +145,11 @@ impl Hyprland {
     fn request(&self, command: &str) -> Result<Vec<u8>, DesktopError> {
         request_within(&self.socket, command, TIMEOUT)
     }
+
+    /// One raw request on the socket, for the input injector.
+    pub(super) fn send(&self, command: &str) -> Result<Vec<u8>, DesktopError> {
+        self.request(command)
+    }
 }
 
 /// What the driver reports when Hyprland stops answering: one monitor over the
@@ -1231,6 +1236,7 @@ mod tests {
             }])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
             hyprland: Some(Hyprland::at(socket, solid)),
+            input: None,
         }
     }
 

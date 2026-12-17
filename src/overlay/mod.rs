@@ -6,6 +6,8 @@ use tokio::time::Instant;
 use crate::desktop::{NormPoint, Rect};
 
 mod fake;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod hyprland;
 mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -46,6 +48,12 @@ pub fn platform_overlay_with_options(
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     #[cfg(target_os = "linux")]
     if lacks_native_overlay(&crate::session::resolve()) {
+        // Hyprland gets a small safety HUD (Confirm dialog and Stop hotkey).
+        #[cfg(feature = "wayland")]
+        match hyprland::HyprlandOverlay::new() {
+            Ok(overlay) => return Ok(std::sync::Arc::new(overlay)),
+            Err(error) => tracing::warn!("No Hyprland HUD: {error}"),
+        }
         // A capture-only session still works, for example over MCP, so run
         // without a HUD instead of failing.
         tracing::warn!("No on-screen overlay on native Wayland yet. Continuing without one.");

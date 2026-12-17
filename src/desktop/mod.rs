@@ -64,10 +64,13 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
             Outcome::Ready { control, .. } => {
                 match control.note {
                     Some(note) => tracing::info!("{note}"),
-                    None if control.backend == crate::session::Session::Wayland => {
+                    None if control.backend == crate::session::Session::Wayland
+                        && std::env::var("DESKDIVE_WAYLAND_INPUT").as_deref() != Ok("1") =>
+                    {
                         tracing::warn!(
                             "Wayland support is in development: screen capture works, \
-                             but mouse and keyboard control are not available yet."
+                             but mouse and keyboard control are not available yet. \
+                             On Hyprland, set DESKDIVE_WAYLAND_INPUT=1 (docs/hyprland-input.md)."
                         );
                     }
                     None => {}
