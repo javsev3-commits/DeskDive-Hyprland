@@ -1,5 +1,8 @@
 <div align="center">
 
+> **Hyprland / Omarchy fork.** This fork adds native Wayland **mouse and keyboard control for Hyprland** (including Omarchy), which upstream DeskDive does not have yet: pointer/key injection, takeover detection, and a Confirm/Stop safety HUD. If DeskDive can see your screen but cannot click or type on Hyprland ("Input control is not available on this desktop"), this is the fix. Setup, safety model and known gaps: [docs/hyprland-input.md](docs/hyprland-input.md). Build with `cargo build --release --features wayland` and run with `DESKDIVE_WAYLAND_INPUT=1 deskdive mcp --session wayland`. Based on upstream `main` plus upstream PR 6; not affiliated with or endorsed by the upstream maintainers.
+
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/deskdive-logo-light.png">
