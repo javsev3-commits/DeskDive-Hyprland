@@ -25,6 +25,10 @@ use tokio::sync::broadcast;
 use super::{Overlay, OverlayError, OverlayEvent, PillState, Scene};
 
 const POLL: Duration = Duration::from_millis(100);
+/// How long a closed dialog may still be fading out, and borders changing color.
+/// The controller compares the screen with how it was before the question and
+/// drops the approved action if anything differs.
+const SETTLE: Duration = Duration::from_millis(600);
 
 pub struct HyprlandOverlay {
     events: broadcast::Sender<OverlayEvent>,
@@ -142,6 +146,9 @@ impl HyprlandOverlay {
                 Ok(mut child) => wait_unless_superseded(&mut child, &current, review_id),
                 Err(_) => false,
             };
+            if allowed {
+                std::thread::sleep(SETTLE);
+            }
             // A superseded review has already been answered or cancelled.
             if current.load(Ordering::SeqCst) == review_id {
                 let _ = tx.send(if allowed {

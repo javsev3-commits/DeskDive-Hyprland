@@ -48,7 +48,9 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 * Destructive actions open a `zenity` Allow/Deny dialog. Deny, close, or no
   answer before the deadline cancels the action. While it is open the controller
   accepts no other action, and no DeskDive process presses or types anything.
-  The dialog closes if DeskDive dies.
+  The dialog closes if DeskDive dies. After Allow, DeskDive waits 0.6 seconds for
+  the dialog to fade and then acts only if the screen looks as it did before the
+  question, so leave the window alone until the action happens.
 * Shortcuts that close a window, a tab or an app count as destructive: `w` or
   `q` with Super/Cmd or Ctrl, and `F4` with Alt or Ctrl, whatever else is held.
   This goes by the usual meaning of the keys, so a shortcut you have bound to
@@ -76,6 +78,9 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 * A pause or stop lives in the DeskDive process. If the MCP host restarts it, the
   new process starts ready. Claude Desktop restarts a server after any JSON-RPC
   error, so refused tool calls are reported as tool results with `isError`.
+* An approved action is dropped, and the session paused, if anything on screen
+  changed since the question was asked. A clock in the bar that changes minute in
+  between is enough. Ask again.
 * Physical **keyboard** and button takeover is not detected, and neither is
   double-Escape. Both need read access to `/dev/input`, which this fork does not
   open. Use the Stop hotkey.
