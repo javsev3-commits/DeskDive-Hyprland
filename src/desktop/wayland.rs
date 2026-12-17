@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use zbus::{Fd, OwnedVariant, Variant};
 
+mod hyprland;
+
 use super::kwin::{self, LogicalOutput};
 use super::*;
 
@@ -27,11 +29,26 @@ struct WaylandMonitor {
     logical: Rect,
 }
 
-#[derive(Clone)]
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
+    /// Present in a Hyprland session using grim: the compositor's own monitors.
+    hyprland: Option<hyprland::Hyprland>,
+}
+
+/// `observe` runs on a clone. The monitor list and Hyprland capture mode are
+/// copied, so one observation cannot switch another from per-output grim to a
+/// whole-desktop capture. Session state in `core` stays shared.
+impl Clone for WaylandDesktop {
+    fn clone(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            monitors: Arc::new(Mutex::new(self.monitors.lock().unwrap().clone())),
+            capture: Arc::clone(&self.capture),
+            hyprland: self.hyprland.clone(),
+        }
+    }
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -244,9 +261,16 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage, DesktopError> {
 }
 
 fn grim_frame() -> Result<RgbaImage, DesktopError> {
+    grim_capture(&[])
+}
+
+/// `grim` with extra `selection` arguments, such as `-o NAME`.
+fn grim_capture(selection: &[String]) -> Result<RgbaImage, DesktopError> {
     let tool = CaptureTool::Grim;
     let output = output_within(
-        std::process::Command::new("grim").args(["-t", "png", "-"]),
+        std::process::Command::new("grim")
+            .args(selection)
+            .args(["-t", "png", "-"]),
         tool.timeout(),
     )
     .map_err(|e| launch_error(tool, e))?;
@@ -1197,11 +1221,14 @@ impl WaylandDesktop {
             },
             logical: bounds,
         };
-        Ok(Self {
+        let desktop = Self {
             core: Arc::default(),
             monitors: Arc::new(Mutex::new(vec![monitor])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
-        })
+            hyprland: hyprland::Hyprland::from_env(),
+        };
+        desktop.refresh_hyprland();
+        Ok(desktop)
     }
 
     fn new_kwin() -> Result<Self, DesktopError> {
@@ -1230,6 +1257,7 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(vec![monitor])),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    hyprland: None,
                 });
             }
             Err(discovery) => return Err(discovery),
@@ -1239,6 +1267,7 @@ impl WaylandDesktop {
                 core: Arc::default(),
                 monitors: Arc::new(Mutex::new(monitors)),
                 capture: Arc::new(Mutex::new(CaptureTool::KWin)),
+                hyprland: None,
             }),
             Err(primary) if kwin_error_is_unavailable(&primary) => {
                 let monitors = fallback_monitors_from_outputs(&outputs)?;
@@ -1255,10 +1284,51 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(monitors)),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    hyprland: None,
                 })
             }
             Err(primary) => Err(primary),
         }
+    }
+
+    /// Re-read Hyprland's monitors into the snapshot. When it stops
+    /// answering, warn once and fall back to the single whole-desktop monitor.
+    fn refresh_hyprland(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(hyprland) = &self.hyprland else {
+            return;
+        };
+        let answer = hyprland.monitors();
+        let mut snapshot = self.monitors.lock().unwrap();
+        match answer {
+            Ok(monitors) => {
+                *snapshot = monitors;
+                hyprland.typed.store(true, Relaxed);
+                if hyprland.degraded.swap(false, Relaxed) {
+                    tracing::info!("Hyprland is answering again");
+                }
+            }
+            Err(e) => {
+                // `typed` belongs to this clone. A concurrent observation has
+                // its own flag and its own monitor list.
+                if hyprland.typed.swap(false, Relaxed) {
+                    *snapshot = vec![hyprland::single_monitor(&snapshot)];
+                }
+                if !hyprland.degraded.swap(true, Relaxed) {
+                    tracing::warn!("{e}. Treating the desktop as one monitor.");
+                }
+            }
+        }
+    }
+
+    /// Hyprland and its monitors, while they are what this clone's snapshot holds.
+    fn hyprland_snapshot(&self) -> Option<(&hyprland::Hyprland, Vec<WaylandMonitor>)> {
+        let hyprland = self.hyprland.as_ref()?;
+        let snapshot = self.monitors.lock().unwrap();
+        hyprland
+            .typed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| (hyprland, snapshot.clone()))
     }
 }
 
@@ -1272,6 +1342,7 @@ impl Driver for WaylandDesktop {
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        self.refresh_hyprland();
         Ok(self
             .monitors
             .lock()
@@ -1284,6 +1355,11 @@ impl Driver for WaylandDesktop {
         let tool = *self.capture.lock().unwrap();
         match tool {
             CaptureTool::Grim => {
+                // The snapshot `monitors()` took for this observation. A typed
+                // desktop is never captured as one whole-desktop frame.
+                if let Some((hyprland, monitors)) = self.hyprland_snapshot() {
+                    return hyprland.capture(&monitors, bounds);
+                }
                 let image = frame(CaptureTool::Grim)?;
                 if let Some(monitor) = self.monitors.lock().unwrap().first_mut() {
                     let bounds = extent(&image);
@@ -1320,7 +1396,15 @@ impl Driver for WaylandDesktop {
         }
     }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
-        Ok(None)
+        let Some((hyprland, monitors)) = self.hyprland_snapshot() else {
+            return Ok(None);
+        };
+        // Which window has focus is context, not something an observation
+        // should fail over.
+        Ok(hyprland.active_window(&monitors).unwrap_or_else(|e| {
+            tracing::debug!("active window unavailable: {e}");
+            None
+        }))
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
@@ -1381,6 +1465,7 @@ mod tests {
                 logical: bounds,
             }])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            hyprland: None,
         }
     }
 
