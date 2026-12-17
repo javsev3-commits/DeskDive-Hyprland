@@ -1,0 +1,5 @@
+#!/bin/sh
+# Resume after a stop or a takeover pause. Clears a stale stop request too.
+rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+rm -f "$rt/deskdive.stop"
+touch "$rt/deskdive.resume"

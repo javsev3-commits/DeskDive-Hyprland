@@ -54,11 +54,14 @@ impl Hyprland {
     /// `None` outside a Hyprland session, or when its socket is not the
     /// compositor on `WAYLAND_DISPLAY`.
     pub fn from_env() -> Option<Self> {
-        Self::from_vars(
-            std::env::var_os("XDG_RUNTIME_DIR"),
-            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
-            std::env::var_os("WAYLAND_DISPLAY"),
-        )
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let display = std::env::var_os("WAYLAND_DISPLAY");
+        // MCP hosts and services often start DeskDive with a scrubbed
+        // environment that has `WAYLAND_DISPLAY` but no signature.
+        let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| discover_signature(runtime.as_deref()?, display.as_deref()?));
+        Self::from_vars(runtime, signature, display)
     }
 
     fn from_vars(
@@ -412,6 +415,26 @@ fn unix_addr(path: &std::path::Path) -> std::io::Result<(libc::sockaddr_un, libc
     let len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
     Ok((addr, len))
+}
+
+/// The signature of the live Hyprland serving `wayland_display`, found by
+/// looking in `$XDG_RUNTIME_DIR/hypr/`. With several candidates the most
+/// recently started one wins.
+fn discover_signature(
+    runtime: &std::ffi::OsStr,
+    wayland_display: &std::ffi::OsStr,
+) -> Option<std::ffi::OsString> {
+    std::fs::read_dir(PathBuf::from(runtime).join("hypr"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join(".socket.sock").exists())
+        .filter(|entry| lock_matches_display(&entry.path().join("hyprland.lock"), wayland_display))
+        .filter_map(|entry| {
+            let started = entry.path().join("hyprland.lock").metadata().ok()?.modified().ok()?;
+            Some((started, entry.file_name()))
+        })
+        .max_by_key(|(started, _)| *started)
+        .map(|(_, name)| name)
 }
 
 /// `hyprland.lock` is `pid\n<wayland socket>\n`. The socket has to be the
@@ -1176,6 +1199,26 @@ mod tests {
         assert!(Hyprland::from_vars(runtime_dir(), Some(signature.clone()), display()).is_none());
         std::fs::write(dir.join("hyprland.lock"), b"1\nwayland-1\n").unwrap();
         assert!(Hyprland::from_vars(runtime_dir(), Some(signature), display()).is_some());
+    }
+
+    #[test]
+    fn a_scrubbed_environment_finds_the_session_by_its_display() {
+        let runtime = tempfile::tempdir().unwrap();
+        let make = |name: &str, display: &[u8]| {
+            let dir = runtime.path().join("hypr").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            UnixListener::bind(dir.join(".socket.sock")).unwrap();
+            std::fs::write(dir.join("hyprland.lock"), [b"1\n", display].concat()).unwrap();
+        };
+        make("other_1", b"wayland-9\n");
+        let find = |display: &str| {
+            discover_signature(runtime.path().as_os_str(), std::ffi::OsStr::new(display))
+        };
+        assert_eq!(find("wayland-1"), None);
+        make("mine_2", b"wayland-1\n");
+        assert_eq!(find("wayland-1"), Some("mine_2".into()));
+        assert_eq!(find("wayland-9"), Some("other_1".into()));
+        assert_eq!(find("wayland-3"), None);
     }
 
     #[test]

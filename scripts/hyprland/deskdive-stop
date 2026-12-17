@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stop DeskDive's Hyprland input. Bind to a key (docs/hyprland-input.md).
+rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+touch "$rt/deskdive.stop"
+notify-send -a DeskDive "DeskDive" "Stop requested" 2>/dev/null

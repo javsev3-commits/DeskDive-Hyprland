@@ -22,6 +22,10 @@ Build with `cargo build --release --features wayland`.
 | Stop | `touch $XDG_RUNTIME_DIR/deskdive.stop` (bind it to a key) |
 | Takeover | The cursor is polled; movement DeskDive did not cause pauses the session |
 
+DeskDive finds the running Hyprland by itself, so it also works when an MCP
+host launches it without `HYPRLAND_INSTANCE_SIGNATURE`. `wtype` is run with a
+UTF-8 locale for the same reason.
+
 Requirements: Hyprland, `grim`, `wtype`, `zenity`, `notify-send`, and write
 access to `/dev/uinput` (a udev ACL or the `input` group).
 
@@ -30,13 +34,16 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 * Destructive actions open a `zenity` Allow/Deny dialog. Deny, close, or no
   answer before the deadline cancels the action. While it is open the controller
   accepts no other action.
-* Stop hotkey (Hyprland Lua config):
+* Stop hotkey. Copy `scripts/hyprland/deskdive-stop` and `deskdive-resume` onto
+  your `PATH`, then bind the stop script (Hyprland Lua config):
 
   ```lua
-  o.bind("SUPER + CTRL + ESCAPE", "Stop DeskDive", "touch $XDG_RUNTIME_DIR/deskdive.stop")
+  o.bind("SUPER + CTRL + ESCAPE", "Stop DeskDive", "deskdive-stop")
   ```
 
-  `deskdive.resume` in the same directory resumes.
+  A stop terminates the session: even observation is refused until the agent
+  calls `session_resume` (after you agree). `deskdive-resume` clears a stale
+  stop request and asks the controller to resume.
 * Moving the real mouse pauses the session.
 
 ## Known gaps

@@ -341,18 +341,24 @@ impl Injector {
     }
 
     pub(super) async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        let status = tokio::process::Command::new("wtype")
+        // wtype decodes its argv with the C locale's multibyte rules, so a host
+        // that scrubbed the environment would reject every non-ASCII character.
+        let output = tokio::process::Command::new("wtype")
             .arg("--")
             .arg(text)
+            .env("LC_ALL", "C.UTF-8")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .await
             .map_err(|e| DesktopError::Unavailable(format!("wtype is required for typing: {e}")))?;
-        status
-            .success()
-            .then_some(())
-            .ok_or_else(|| DesktopError::Backend(format!("wtype exited with {status}")))
+        output.status.success().then_some(()).ok_or_else(|| {
+            DesktopError::Backend(format!(
+                "wtype failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        })
     }
 
     /// Cursor motion the injector did not cause, as a stream of physical events.

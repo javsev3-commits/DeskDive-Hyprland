@@ -43,7 +43,9 @@ impl Drop for HyprlandOverlay {
 
 impl HyprlandOverlay {
     pub fn new() -> Result<Self, OverlayError> {
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        // The signature variable is often missing when a host launches DeskDive,
+        // so look for Hyprland's runtime directory instead.
+        if !Self::runtime_dir().join("hypr").is_dir() {
             return Err(OverlayError::Unavailable("not a Hyprland session".into()));
         }
         if which("zenity").is_none() {
