@@ -73,6 +73,9 @@ access to `/dev/uinput` (a udev ACL or the `input` group).
 
 ## Known gaps
 
+* A pause or stop lives in the DeskDive process. If the MCP host restarts it, the
+  new process starts ready. Claude Desktop restarts a server after any JSON-RPC
+  error, so refused tool calls are reported as tool results with `isError`.
 * Physical **keyboard** and button takeover is not detected, and neither is
   double-Escape. Both need read access to `/dev/input`, which this fork does not
   open. Use the Stop hotkey.

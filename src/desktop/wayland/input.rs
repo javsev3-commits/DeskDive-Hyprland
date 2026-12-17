@@ -367,6 +367,23 @@ fn awaiting_person(clients: &[Client]) -> bool {
         .any(|c| CONFIRM_TITLES.contains(&c.title.as_str()))
 }
 
+/// Whether a confirmation dialog's process is running, under `proc`. Its window
+/// only appears some 0.2 seconds after its process.
+fn dialog_starting(proc: &std::path::Path) -> bool {
+    let asks = |cmdline: Vec<u8>| {
+        cmdline.split(|b| *b == 0).any(|arg| {
+            arg.strip_prefix(b"--title=")
+                .is_some_and(|title| CONFIRM_TITLES.iter().any(|t| t.as_bytes() == title))
+        })
+    };
+    std::fs::read_dir(proc).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+            .any(asks)
+    })
+}
+
 /// The one window `target` names: its address, exact title or class, or else a
 /// part of the title or class. Several equally good matches are an error, since
 /// picking one would send the next keystrokes to a window nobody chose.
@@ -466,7 +483,9 @@ impl Injector {
 
     /// Refuse to act while a person is being asked for permission.
     fn check_no_dialog(&self) -> Result<(), DesktopError> {
-        if awaiting_person(&clients(&self.hyprland)?) {
+        if dialog_starting(std::path::Path::new("/proc"))
+            || awaiting_person(&clients(&self.hyprland)?)
+        {
             return Err(DesktopError::Backend(
                 "a confirmation dialog is open; only the person may answer it".into(),
             ));
@@ -778,6 +797,23 @@ mod tests {
         for (px, step) in [(0, 1), (960, -1), (1919, -1), (1920, 1), (3839, -1)] {
             assert_eq!(nudge(&monitors, px), step, "{px}");
         }
+    }
+
+    #[test]
+    fn a_dialog_counts_from_the_start_of_its_process() {
+        let proc = tempfile::tempdir().unwrap();
+        let run = |pid: &str, cmdline: &str| {
+            std::fs::create_dir(proc.path().join(pid)).unwrap();
+            std::fs::write(proc.path().join(pid).join("cmdline"), cmdline).unwrap();
+        };
+        run("1", "grep\0DeskDive: confirm action\0");
+        run("2", "zenity\0--question\0--title=Something else\0");
+        assert!(!dialog_starting(proc.path()));
+        run(
+            "3",
+            "zenity\0--title=wayland-control: confirm action\0--width=420\0",
+        );
+        assert!(dialog_starting(proc.path()));
     }
 
     #[test]

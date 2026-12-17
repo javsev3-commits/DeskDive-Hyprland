@@ -122,8 +122,17 @@ async fn observe_returns_a_png_and_an_envelope_that_fences_act_and_annotate() {
     assert_eq!(io.scenes.lock().unwrap().last().unwrap().shapes.len(), 1);
 }
 
+/// Refusals are tool results. A JSON-RPC error makes Claude Desktop restart the
+/// server, which would undo the pause or stop.
+fn refusal(response: &Value) -> &Value {
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let error = &response["result"]["structuredContent"];
+    assert_eq!(response["result"]["content"][0]["text"], error["message"]);
+    error
+}
+
 fn assert_blocked(response: &Value, state: &str) {
-    let error = &response["error"];
+    let error = refusal(response);
     assert_eq!(error["code"], -32001);
     assert_eq!(error["data"]["state"], state);
     assert_eq!(error["message"], ERR_MCP_BLOCKED.replace("{}", state));
@@ -193,7 +202,7 @@ async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
         PillState::Reviewing(prompt) if prompt.review_id == review_id));
     assert_blocked(&replies[1], "reviewing");
     assert_blocked(&replies[2], "reviewing");
-    assert_eq!(replies[3]["error"]["code"], -32602);
+    assert_eq!(refusal(&replies[3])["code"], -32602);
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(
         control.status().await.unwrap().state,
@@ -223,9 +232,10 @@ async fn malformed_lines_do_not_corrupt_the_following_frame_or_execute_notificat
 {"jsonrpc":"2.0","id":5,"method":"ping"}
 "#).await;
     assert_eq!(replies.len(), 5);
-    for (frame, code) in replies.iter().zip([-32700, -32600, -32601, -32602]) {
+    for (frame, code) in replies.iter().zip([-32700, -32600, -32601]) {
         assert_eq!(frame["error"]["code"], code);
     }
+    assert_eq!(refusal(&replies[3])["code"], -32602);
     assert!(replies[0]["id"].is_null());
     assert_eq!(replies[4]["id"], 5);
     assert!(replies[4]["result"].is_object());
@@ -326,7 +336,7 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
     )
     .await;
     for reply in replies {
-        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(refusal(&reply)["code"], -32602);
     }
     assert!(!io.trace.lock().unwrap().contains(&"observe"));
 }

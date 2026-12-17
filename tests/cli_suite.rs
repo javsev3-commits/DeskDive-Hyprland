@@ -1525,7 +1525,7 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "deskdive");
     for frame in &frames[1..] {
-        assert_eq!(frame["error"]["code"], -32000);
+        assert_eq!(frame["result"]["structuredContent"]["code"], -32000);
     }
 }
 

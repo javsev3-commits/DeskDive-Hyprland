@@ -153,7 +153,7 @@ async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Resul
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/call" => call(control, params).await,
+        "tools/call" => Ok(call(control, params).await.unwrap_or_else(refused)),
         "tools/list" => Ok(json!({"tools":tools()})),
         _ => Err(error(-32601, "Method not found")),
     }
@@ -286,6 +286,17 @@ fn tool_result(data: Value, failed: bool) -> Value {
         "content":[{"type":"text","text":data.to_string()}],
         "structuredContent":data,
         "isError":failed,
+    })
+}
+
+/// A tool call that was refused or failed, as a result rather than a JSON-RPC
+/// error. Claude Desktop restarts the server after any JSON-RPC error, and the
+/// new process knows nothing of the pause or stop that caused the refusal.
+fn refused(error: Value) -> Value {
+    json!({
+        "content":[{"type":"text","text":error["message"]}],
+        "structuredContent":error,
+        "isError":true,
     })
 }
 
